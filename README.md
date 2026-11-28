@@ -1,0 +1,158 @@
+# Jogo da Vida de Conway — IMD1116 (Computação de Alto Desempenho)
+
+Simulação do Jogo da Vida (B3/S23, vizinhança de Moore, fronteira toroidal) em
+quatro versões — sequencial, MPI + OpenMP, OpenMP em GPU e CUDA — como problema BSP.
+
+Este README descreve a **infraestrutura comum de dados e validação**
+(responsável: Rodrigo), que todas as versões usam.
+
+```
+include/grid_io.h      header comum de I/O (formato grid.bin, checksum, partição em faixas)
+common/grid_io.c       implementação (também empacotada em lib/libgridio.a)
+tools/gen_soup.c       gerador de sopa aleatória com semente fixa
+tools/rle2grid.c       conversor de padrões RLE (LifeWiki/Golly) -> grid.bin
+tools/gridsum.c        checksum + população + dimensões (+ desenho ASCII)
+tools/gridcmp.c        comparação bit a bit entre duas grades
+tools/life_ref.c       oráculo de teste (implementação ingênua, NÃO é o baseline)
+patterns/*.rle         glider, block, beehive, blinker, toad, beacon, pulsar,
+                       pentadecathlon, Gosper glider gun
+patterns/fetch_large.sh baixa e converte o OTCA metapixel (demonstração)
+tests/run_tests.sh     testes com padrões conhecidos + comparação com o oráculo
+tests/validate.sh      validação cruzada referência x candidata (checksum)
+tests/test_grid_io.c   testes unitários do header de I/O
+```
+
+## Compilação
+
+```bash
+sudo apt install make        # se ainda não tiver
+make                         # ferramentas em bin/, biblioteca em lib/libgridio.a
+make test                    # roda todos os testes
+make data                    # gera data/soup_{1024,4096,8192,16384}.bin (d=0.35, semente 42)
+make data SIZES=32768        # 32768² (1 GiB) se houver disco/memória
+```
+
+## Formato `grid.bin`
+
+Todas as versões leem e escrevem o mesmo formato binário (little-endian):
+
+| offset | tipo                          | conteúdo                              |
+|-------:|-------------------------------|---------------------------------------|
+| 0      | `int32_t`                     | largura (N)                           |
+| 4      | `int32_t`                     | altura                                |
+| 8      | `uint8_t[altura][largura]`    | células: 0 = morta, 1 = viva, row-major |
+
+A linha `r` começa em `8 + r * largura` — use `grid_row_offset(w, r)` como
+deslocamento do `MPI_File_read_at`.
+
+## Usando o header comum na sua versão
+
+```c
+#include "grid_io.h"
+
+int32_t w, h;
+uint8_t *cells;
+int err = grid_read("entrada.bin", &w, &h, &cells);      /* valida tudo */
+if (err) { fprintf(stderr, "%s\n", grid_strerror(err)); return 1; }
+/* ... simula ... */
+grid_write("saida.bin", w, h, cells);
+printf("checksum %016llx\n", (unsigned long long)grid_checksum(cells, grid_cells(w, h)));
+```
+
+Funções úteis para cada versão:
+
+- **MPI**: `grid_partition(h, P, rank, &rows, &row0)` divide as linhas com o
+  resto nos primeiros ranks (diferença máxima de 1 linha), e `grid_read_header`
+  dá as dimensões antes do `MPI_File_read_at(f, grid_row_offset(w, row0), ...)`.
+  Sem MPI-IO dá para ler a faixa direto no buffer com halo:
+  `grid_read_rows(path, row0, rows, buf + w)`.
+- **Checksum por faixas**: `grid_checksum_update(h, dados, n)` é incremental;
+  o resultado só é igual ao do arquivo se as faixas forem processadas na ordem
+  das linhas (ex.: rank 0 recebe as faixas na ordem e atualiza).
+- **CUDA / C++**: o header tem `extern "C"`; compile `common/grid_io.c` com
+  `gcc` e ligue o objeto, ou use `lib/libgridio.a`.
+
+Compilação: `gcc -O3 -fopenmp -Iinclude minha_versao.c common/grid_io.c -o bin/life_xxx`.
+
+## Interface de linha de comando dos simuladores
+
+Para os testes e a validação cruzada funcionarem com qualquer versão, todo
+simulador aceita:
+
+```
+<simulador> <entrada.bin> <saida.bin> <geracoes>
+```
+
+roda exatamente `<geracoes>` gerações e grava a grade final em `<saida.bin>`.
+Opções extras (frequência do Allreduce, variante com cópia host/device, etc.)
+podem vir **depois** desses três argumentos ou por variável de ambiente.
+
+## Ferramentas
+
+```bash
+# sopa aleatória: 4096², 35% vivas, semente 42 (reprodutível em qualquer máquina)
+bin/gen_soup -n 4096 -d 0.35 -s 42 -o data/soup_4096.bin
+bin/gen_soup -n 1000 -H 600 -o retangular.bin        # largura x altura diferentes
+
+# padrão RLE -> grid.bin (centralizado, ou numa posição dada)
+bin/rle2grid -g 256x256 patterns/gosper_glider_gun.rle gun.bin
+bin/rle2grid -g 32x32 -p 5,5 patterns/glider.rle glider.bin
+bin/rle2grid -m 10 patterns/pulsar.rle pulsar.bin    # tamanho do padrão + margem 10
+
+# checksum / população (formato estável: checksum  LxA  pop=N  arquivo)
+bin/gridsum saida.bin
+bin/gridsum -s glider.bin                            # desenha em ASCII (até 200x200)
+
+# comparação bit a bit (saída 0 = idênticos, 1 = diferentes, 2 = erro)
+bin/gridcmp ref.bin teste.bin
+```
+
+**Checksum oficial**: FNV-1a de 64 bits sobre os bytes das células, sem o
+cabeçalho. É o que todas as versões devem imprimir para comparação rápida.
+
+**Reprodutibilidade do gerador**: `gen_soup` usa xoshiro256** semeado por
+splitmix64 (não depende de `rand()`); cada número de 64 bits gera 2 células
+(metade baixa, depois alta) e a célula é viva se o valor de 32 bits for menor
+que `floor(d·2^32)`. A grade é gravada linha a linha, então 32768² não exige
+1 GiB de RAM.
+
+## Testes e validação
+
+```bash
+make test                                         # testa o oráculo + ferramentas
+SIM=./bin/life_seq tests/run_tests.sh             # testa a versão sequencial
+SIM="mpirun -np 4 ./bin/life_mpi" tests/run_tests.sh
+```
+
+O `run_tests.sh` verifica:
+
+1. ferramentas (I/O, determinismo e densidade do gerador, códigos de saída do gridcmp, erros do rle2grid);
+2. **vidas paradas** (block, beehive) não mudam;
+3. **osciladores** voltam ao estado inicial após o período (blinker/toad/beacon 2,
+   pulsar 3, pentadecathlon 15) e *não* antes;
+4. **glider** desloca (+1,+1) a cada 4 gerações e dá a volta no toro
+   (inclusive começando no canto e em grade não quadrada 40×24, que pega
+   troca de largura/altura);
+5. **Gosper glider gun**: população 36 + 5k na geração 30k;
+6. comparação bit a bit com o oráculo em sopas de tamanhos ímpares e não quadrados.
+
+A bateria foi conferida com simuladores propositalmente errados (sem
+fronteira toroidal; regra B36/S23): ambos são reprovados.
+
+**Validação cruzada** (decisão da 2ª reunião: nenhuma versão está pronta sem
+passar no checksum contra a sequencial):
+
+```bash
+tests/validate.sh ./bin/life_seq "mpirun -np 4 ./bin/life_mpi" 100 1024 4096
+tests/validate.sh ./bin/life_seq ./bin/life_cuda 500 8192
+```
+
+## Padrões grandes (demonstração)
+
+```bash
+patterns/fetch_large.sh     # baixa o OTCA metapixel da LifeWiki e converte
+```
+
+Se o site bloquear o download (403), baixe o RLE pelo navegador em
+<https://conwaylife.com/wiki/OTCA_metapixel>, salve como
+`patterns/large/otcametapixel.rle` e rode o script de novo.

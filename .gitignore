@@ -1,0 +1,5 @@
+bin/
+lib/
+data/
+*.o
+patterns/large/

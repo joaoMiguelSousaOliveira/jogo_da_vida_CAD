@@ -1,0 +1,4 @@
+#N Blinker
+#C Oscilador de periodo 2.
+x = 3, y = 1, rule = B3/S23
+3o!
