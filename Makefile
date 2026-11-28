@@ -15,14 +15,14 @@ CPPFLAGS += -Iinclude
 
 BIN   := bin
 LIB   := lib/libgridio.a
-TOOLS := gen_soup rle2grid gridsum gridcmp life_ref
+TOOLS := gen_soup rle2grid gridsum gridcmp life_ref life_seq
 PROGS := $(addprefix $(BIN)/,$(TOOLS)) $(BIN)/test_grid_io
 
 SIZES ?= 1024 4096 8192 16384
 SEED  ?= 42
 DENS  ?= 0.35
 
-.PHONY: all test data clean
+.PHONY: all test data clean bench bench-plot
 
 all: $(PROGS) $(LIB)
 
@@ -47,6 +47,18 @@ data: $(BIN)/gen_soup
 	  f=data/soup_$${n}.bin; \
 	  [ -f $$f ] || $(BIN)/gen_soup -n $$n -d $(DENS) -s $(SEED) -o $$f; \
 	done
+
+# Benchmark da versão sequencial (CSV em results/sequencial/)
+BENCH_SIZES ?= 128 256 512 1024 2048 4096
+BENCH_GENS  ?= 100
+BENCH_RUNS  ?= 5
+
+bench: $(BIN)/life_seq
+	python3 tools/benchmark_seq.py -s $(BENCH_SIZES) -g $(BENCH_GENS) -r $(BENCH_RUNS)
+
+# Gráficos a partir do CSV (PNGs em results/sequencial/)
+bench-plot:
+	.venv/bin/python tools/plot_benchmark.py results/sequencial/benchmark_seq.csv -l "Sequencial"
 
 clean:
 	rm -rf $(BIN) lib

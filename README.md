@@ -14,6 +14,7 @@ tools/rle2grid.c       conversor de padrões RLE (LifeWiki/Golly) -> grid.bin
 tools/gridsum.c        checksum + população + dimensões (+ desenho ASCII)
 tools/gridcmp.c        comparação bit a bit entre duas grades
 tools/life_ref.c       oráculo de teste (implementação ingênua, NÃO é o baseline)
+tools/life_seq.c       **versão sequencial baseline (double buffering, fronteira toroidal)**
 patterns/*.rle         glider, block, beehive, blinker, toad, beacon, pulsar,
                        pentadecathlon, Gosper glider gun
 patterns/fetch_large.sh baixa e converte o OTCA metapixel (demonstração)
@@ -27,20 +28,60 @@ tests/test_grid_io.c   testes unitários do header de I/O
 ```bash
 sudo apt install make        # se ainda não tiver
 make                         # ferramentas em bin/, biblioteca em lib/libgridio.a
-make test                    # roda todos os testes
+make test                    # roda todos os testes (usa life_ref como padrão)
 make data                    # gera data/soup_{1024,4096,8192,16384}.bin (d=0.35, semente 42)
 make data SIZES=32768        # 32768² (1 GiB) se houver disco/memória
 ```
+
+## Versão sequencial (baseline)
+
+A versão sequencial de referência está em `tools/life_seq.c` e compila para `bin/life_seq`.
+
+```bash
+# Compila (já incluso no `make` padrão)
+make
+
+# Executa diretamente
+./bin/life_seq <entrada.bin> <saida.bin> <geracoes>
+
+# Exemplos:
+./bin/life_seq data/soup_1024.bin saida.bin 100
+./bin/life_seq data/soup_4096.bin out.bin 50
+
+# Testes de corretude (45 testes)
+SIM=./bin/life_seq make test
+
+# Validação cruzada vs oráculo
+tests/validate.sh ./bin/life_seq ./bin/life_ref 100 1024 4096
+```
+
+## Benchmark e gráficos (versão sequencial)
+
+```bash
+# Benchmark completo (padrão: 128..4096, 100 gens, 5 runs → CSV em results/sequencial/)
+make bench
+
+# Personalizado
+make bench BENCH_SIZES="128 256 512 1024" BENCH_GENS=200 BENCH_RUNS=3
+
+# Gráficos a partir do CSV (PNGs em results/sequencial/)
+make bench-plot
+```
+
+Variáveis de benchmark:
+- `BENCH_SIZES` — tamanhos N×N (padrão: `128 256 512 1024 2048 4096`)
+- `BENCH_GENS`  — gerações por execução (padrão: `100`)
+- `BENCH_RUNS`  — execuções por tamanho para média/desvio (padrão: `5`)
 
 ## Formato `grid.bin`
 
 Todas as versões leem e escrevem o mesmo formato binário (little-endian):
 
-| offset | tipo                          | conteúdo                              |
-|-------:|-------------------------------|---------------------------------------|
-| 0      | `int32_t`                     | largura (N)                           |
-| 4      | `int32_t`                     | altura                                |
-| 8      | `uint8_t[altura][largura]`    | células: 0 = morta, 1 = viva, row-major |
+| offset | tipo                       | conteúdo                                |
+| -----: | -------------------------- | --------------------------------------- |
+|      0 | `int32_t`                  | largura (N)                             |
+|      4 | `int32_t`                  | altura                                  |
+|      8 | `uint8_t[altura][largura]` | células: 0 = morta, 1 = viva, row-major |
 
 A linha `r` começa em `8 + r * largura` — use `grid_row_offset(w, r)` como
 deslocamento do `MPI_File_read_at`.
@@ -110,7 +151,7 @@ bin/gridcmp ref.bin teste.bin
 **Checksum oficial**: FNV-1a de 64 bits sobre os bytes das células, sem o
 cabeçalho. É o que todas as versões devem imprimir para comparação rápida.
 
-**Reprodutibilidade do gerador**: `gen_soup` usa xoshiro256** semeado por
+**Reprodutibilidade do gerador**: `gen_soup` usa xoshiro256\*\* semeado por
 splitmix64 (não depende de `rand()`); cada número de 64 bits gera 2 células
 (metade baixa, depois alta) e a célula é viva se o valor de 32 bits for menor
 que `floor(d·2^32)`. A grade é gravada linha a linha, então 32768² não exige
@@ -129,7 +170,7 @@ O `run_tests.sh` verifica:
 1. ferramentas (I/O, determinismo e densidade do gerador, códigos de saída do gridcmp, erros do rle2grid);
 2. **vidas paradas** (block, beehive) não mudam;
 3. **osciladores** voltam ao estado inicial após o período (blinker/toad/beacon 2,
-   pulsar 3, pentadecathlon 15) e *não* antes;
+   pulsar 3, pentadecathlon 15) e _não_ antes;
 4. **glider** desloca (+1,+1) a cada 4 gerações e dá a volta no toro
    (inclusive começando no canto e em grade não quadrada 40×24, que pega
    troca de largura/altura);
