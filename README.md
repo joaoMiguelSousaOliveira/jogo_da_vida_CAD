@@ -73,6 +73,32 @@ Variáveis de benchmark:
 - `BENCH_GENS`  — gerações por execução (padrão: `100`)
 - `BENCH_RUNS`  — execuções por tamanho para média/desvio (padrão: `5`)
 
+## Versão CUDA
+
+`tools/life_cuda.cu` (compila para `bin/life_cuda`). Duas variantes do kernel,
+ambas com uma thread por célula e blocos 32×8, fronteira toroidal, dois buffers
+no device e redução da população por bloco (shuffle + shared) com `atomicAdd`:
+`basic` (leitura direta) e `tiled` (tile 34×10 na memória compartilhada).
+
+```bash
+make cuda                      # RTX 2060 Super (sm_75)
+make cuda CUDA_ARCH=sm_80      # A100 (NPAD)
+
+./bin/life_cuda <entrada.bin> <saida.bin> <geracoes> [basic|tiled]
+LIFE_REDUCE_EVERY=10 ./bin/life_cuda data/soup_4096.bin out.bin 100   # conta população a cada 10 ger.
+
+# Validação contra a sequencial
+tests/validate.sh ./bin/life_seq ./bin/life_cuda 100 127 1024 4096
+LIFE_VARIANT=tiled tests/validate.sh ./bin/life_seq ./bin/life_cuda 100 127 1024 4096
+SIM=./bin/life_cuda tests/run_tests.sh
+LIFE_VARIANT=tiled SIM=./bin/life_cuda tests/run_tests.sh
+```
+
+O stdout tem só a linha `checksum ...`. Os tempos saem no stderr em uma linha
+`TIMING variant=.. w=.. h=.. gens=.. read_ms=.. h2d_ms=.. kernel_ms=.. d2h_ms=..
+write_ms=.. pop=..`, com `kernel_ms` (cudaEvent) separado das cópias host↔device
+e do I/O. Para validar a variante `tiled` use `LIFE_VARIANT=tiled`.
+
 ## Formato `grid.bin`
 
 Todas as versões leem e escrevem o mesmo formato binário (little-endian):

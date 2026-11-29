@@ -22,7 +22,7 @@ SIZES ?= 1024 4096 8192 16384
 SEED  ?= 42
 DENS  ?= 0.35
 
-.PHONY: all test data clean bench bench-plot
+.PHONY: all test data clean bench bench-plot cuda
 
 all: $(PROGS) $(LIB)
 
@@ -59,6 +59,17 @@ bench: $(BIN)/life_seq
 # Gráficos a partir do CSV (PNGs em results/sequencial/)
 bench-plot:
 	.venv/bin/python tools/plot_benchmark.py results/sequencial/benchmark_seq.csv -l "Sequencial"
+
+# Versão CUDA (precisa de nvcc; fora do `make` padrão para não quebrar quem não tem GPU).
+#   make cuda                       RTX 2060 Super (Turing, sm_75)
+#   make cuda CUDA_ARCH=sm_80       A100 (Ampere)
+NVCC      ?= nvcc
+CUDA_ARCH ?= sm_75
+
+cuda: $(BIN)/life_cuda
+
+$(BIN)/life_cuda: tools/life_cuda.cu $(LIB) include/grid_io.h | $(BIN)
+	$(NVCC) -O3 -std=c++14 -arch=$(CUDA_ARCH) $(CPPFLAGS) $< $(LIB) -o $@
 
 clean:
 	rm -rf $(BIN) lib
