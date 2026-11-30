@@ -95,9 +95,60 @@ LIFE_VARIANT=tiled SIM=./bin/life_cuda tests/run_tests.sh
 ```
 
 O stdout tem só a linha `checksum ...`. Os tempos saem no stderr em uma linha
-`TIMING variant=.. w=.. h=.. gens=.. read_ms=.. h2d_ms=.. kernel_ms=.. d2h_ms=..
-write_ms=.. pop=..`, com `kernel_ms` (cudaEvent) separado das cópias host↔device
-e do I/O. Para validar a variante `tiled` use `LIFE_VARIANT=tiled`.
+`TIMING variant=.. w=.. h=.. gens=.. gens_run=.. readbacks=.. read_ms=.. h2d_ms=..
+kernel_ms=.. d2h_ms=.. write_ms=.. pop=..`, com `kernel_ms` (cudaEvent) separado das
+cópias host↔device da grade e do I/O. O `kernel_ms` inclui a contagem de população
+(fundida ao kernel de passo) e as `readbacks` leituras síncronas dela; use
+`kernel_ms / gens_run` para o tempo por geração (com extinção antecipada,
+`gens_run < gens`). Para validar a variante `tiled` use `LIFE_VARIANT=tiled`.
+
+## Limites
+
+Há três limites diferentes, com origens diferentes. Para os tamanhos do projeto
+(até 32768²), nenhum deles é atingido.
+
+| Limite | Valor | Origem | Vale para |
+|---|---|---|---|
+| Dimensão do `grid.bin` | 1.048.576 (2²⁰) por lado | Constante de software (`GRID_MAX_DIM`) | Todas as versões |
+| Altura na versão CUDA | 524.280 linhas | Arquitetura do CUDA (grade de blocos) | Só `life_cuda` |
+| Memória | N² bytes por buffer (2 buffers) | Hardware (RAM ou memória da GPU) | Todas as versões |
+
+**1. Dimensão máxima do `grid.bin`: 2²⁰ por lado (todas as versões).**
+Definida em `include/grid_io.h` (`GRID_MAX_DIM`) e aplicada em três lugares:
+`grid_read` (usado pela `life_seq` e pela `life_cuda`), `gen_soup` e `rle2grid`.
+Não depende de hardware nem é exclusiva do gerador: ao alterar o valor e
+recompilar tudo, o teto muda para todas as versões. É um limite de *sanidade*, não
+técnico: serve para rejeitar na hora um arquivo corrompido ou que não seja um
+`grid.bin` (cujos 8 primeiros bytes seriam lidos como dimensões absurdas) e para
+garantir que `largura × altura` nunca estoure a aritmética de índices. O código
+da sequencial não impõe teto próprio: os índices usam `size_t`.
+
+**2. Altura máxima da versão CUDA: 524.280 linhas.**
+O eixo y da grade de blocos aceita no máximo 65.535 blocos, e cada bloco cobre
+8 linhas (65.535 × 8). É uma característica da arquitetura CUDA, igual em
+qualquer GPU NVIDIA moderna (RTX 2060 Super, A100 etc.), e não do gerador, do
+`grid_io` ou da memória da máquina. Acima disso o programa encerra com uma
+mensagem de erro e nunca produz saída errada. A largura não tem esse limite. O
+limite foi mantido de propósito, porque o projeto vai só até 32768². Se um dia
+for preciso suportar alturas maiores, a solução é uma grade 1D linearizada
+(`bx = blockIdx.x % nbx`, `by = blockIdx.x / nbx`), que mantém a ordem de
+lançamento dos blocos e remove o limite.
+
+**3. Memória (depende da máquina).**
+Cada versão guarda dois buffers de N² bytes (1 byte por célula). Na CUDA eles
+ficam na memória da GPU; nas versões de CPU, na RAM.
+
+| Grade | 1 buffer | 2 buffers |
+|---|---|---|
+| 8192² | 64 MiB | 128 MiB |
+| 16384² | 256 MiB | 512 MiB |
+| 32768² | 1 GiB | 2 GiB |
+| 65536² | 4 GiB | 8 GiB |
+
+Por exemplo, uma GPU de 8 GB (RTX 2060 Super) comporta 32768² com folga, mas
+não 65536², pois o `cudaMalloc` falha com erro CUDA. Esse é o primeiro limite que
+apareceria se alguém tentasse ir além dos tamanhos do projeto, muito antes dos
+dois anteriores (2²⁰ × 2²⁰ células seriam 1 TiB por buffer).
 
 ## Formato `grid.bin`
 

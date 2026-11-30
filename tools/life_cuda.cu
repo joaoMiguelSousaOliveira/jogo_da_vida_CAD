@@ -19,10 +19,15 @@
  *                      é idêntica). 0 (padrão): conta só na última geração.
  *
  * Medições (stderr, uma linha parseável):
- *   TIMING variant=.. w=.. h=.. gens=.. read_ms=.. h2d_ms=.. kernel_ms=..
- *          d2h_ms=.. write_ms=.. pop=..
- *   kernel_ms mede só as gerações no device (cudaEvent), separado das cópias
- *   host<->device e do I/O de arquivo, como pede a proposta.
+ *   TIMING variant=.. w=.. h=.. gens=.. gens_run=.. readbacks=.. read_ms=..
+ *          h2d_ms=.. kernel_ms=.. d2h_ms=.. write_ms=.. pop=..
+ *   kernel_ms mede o laço de gerações no device (cudaEvent), separado das cópias
+ *   host<->device da grade e do I/O de arquivo, como pede a proposta.
+ *   ATENÇÃO: o laço inclui a contagem de população (fundida ao kernel de passo)
+ *   e as leituras síncronas dela (`readbacks`): 1 na última geração, mais uma a
+ *   cada K gerações com LIFE_REDUCE_EVERY=K. Para tempo por geração use
+ *   kernel_ms / gens_run (não gens: com extinção antecipada gens_run < gens).
+ *   Para isolar o custo da redução, compare execuções com K=0 e K=1.
  *
  * Os dois buffers ficam no device durante toda a simulação.
  */
@@ -226,9 +231,15 @@ int main(int argc, char **argv)
 
     size_t n = grid_cells(w, h);
     dim3 block(BX, BY);
+    /* Limite da versão CUDA: o eixo y da grade aceita no máximo 65535 blocos,
+     * e cada bloco cobre BY=8 linhas, logo altura <= 524.280. Isso é MENOR que o
+     * GRID_MAX_DIM (2^20) do grid_io; está fora do escopo do projeto (N <= 32768).
+     * Ver a seção "Limites" do README. */
     dim3 grid((w + BX - 1) / BX, (h + BY - 1) / BY);
     if (grid.y > 65535) {
-        fprintf(stderr, "altura %d excede o limite de blocos em y (%d linhas)\n",
+        fprintf(stderr,
+                "altura %d excede o limite da versao CUDA (%d linhas); "
+                "veja a secao Limites do README\n",
                 h, 65535 * BY);
         free(host);
         return 1;
@@ -259,6 +270,8 @@ int main(int argc, char **argv)
     /* --- simulação: tudo no device, troca de ponteiros a cada geração --- */
     unsigned long long pop = 0;
     int pop_known = 0;
+    long gens_run = 0;       /* geracoes realmente executadas (< gens se houver extincao) */
+    long readbacks = 0;      /* leituras sincronas da populacao no laco */
     cudaEvent_t k0, k1;
     CUDA_CHECK(cudaEventCreate(&k0));
     CUDA_CHECK(cudaEventCreate(&k1));
@@ -275,9 +288,11 @@ int main(int argc, char **argv)
         }
         CUDA_CHECK(cudaGetLastError());
         uint8_t *tmp = d_cur; d_cur = d_nxt; d_nxt = tmp;
+        gens_run++;
 
         if (last || check) {
             CUDA_CHECK(cudaMemcpy(&pop, d_pop, sizeof pop, cudaMemcpyDeviceToHost));
+            readbacks++;
             pop_known = 1;
             if (pop == 0) break;   /* extinção: grade vazia continua vazia */
         }
@@ -317,10 +332,11 @@ int main(int argc, char **argv)
     printf("checksum %016" PRIx64 "\n", grid_checksum(host, n));
 
     fprintf(stderr,
-            "TIMING variant=%s w=%d h=%d gens=%ld read_ms=%.3f h2d_ms=%.3f "
-            "kernel_ms=%.3f d2h_ms=%.3f write_ms=%.3f pop=%" PRIu64 "\n",
-            variant, w, h, gens, read_ms, h2d_ms, kernel_ms, d2h_ms, write_ms,
-            host_pop);
+            "TIMING variant=%s w=%d h=%d gens=%ld gens_run=%ld readbacks=%ld "
+            "read_ms=%.3f h2d_ms=%.3f kernel_ms=%.3f d2h_ms=%.3f write_ms=%.3f "
+            "pop=%" PRIu64 "\n",
+            variant, w, h, gens, gens_run, readbacks, read_ms, h2d_ms, kernel_ms,
+            d2h_ms, write_ms, host_pop);
 
     cudaFree(d_cur);
     cudaFree(d_nxt);
