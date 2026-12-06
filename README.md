@@ -83,7 +83,7 @@ atualizadas por segundo): `w·h·gens_run / compute_ms / 1000`.
 
 ```bash
 make test-timing                              # valida o contrato da life_seq
-make test-timing SIM="./bin/life_cuda"        # ... ou de outra versão
+make test-timing SIM="./bin/life_cuda"        # Após PR 4
 SIM="mpirun -np 4 ./bin/life_mpi_omp" tests/test_timing.sh
 ```
 
