@@ -5,3 +5,6 @@ results/
 *.o
 patterns/large/
 docs/
+*.bin
+__pycache__/
+.venv/
