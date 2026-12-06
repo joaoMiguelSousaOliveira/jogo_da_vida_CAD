@@ -42,6 +42,7 @@ $(BIN) lib:
 test: all
 	./tests/run_tests.sh
 	SIM="$${SIM:-./bin/life_seq}" ./tests/test_timing.sh
+	python3 ./tests/test_timing_lib.py
 
 # Contrato de medição (include/timing.h) de qualquer simulador:
 #   make test-timing SIM="./bin/life_cuda"     (a CUDA só passa após o PR 4)

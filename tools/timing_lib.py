@@ -12,6 +12,7 @@ Como ferramenta (usada por tests/test_timing.sh):
     # valida o contrato e confere que os campos dados batem (ex.: w=100 gens=10)
     # ARQUIVO = "-" lê do stdin. Código de saída 0 = ok, 1 = inválido.
 """
+import math
 import sys
 
 STR_KEYS = {"version"}
@@ -59,6 +60,10 @@ def parse_timing(text):
                 if k in TIME_KEYS:
                     raise TimingError(f"{k} não é número: {v!r}")
                 t[k] = v
+            # float() aceita 'nan', 'inf' e 'infinity'; nenhuma medição válida é
+            # não finita, e NaN passaria despercebido pelas comparações abaixo.
+            if isinstance(t[k], float) and not math.isfinite(t[k]):
+                raise TimingError(f"{k} não é finito: {v!r}")
 
     for k in TIME_KEYS:
         if t[k] < 0:
@@ -74,7 +79,12 @@ def parse_timing(text):
 
 
 def mcups(t):
-    """Milhões de atualizações de célula por segundo (vazão; compute_ms)."""
+    """Milhões de atualizações de célula por segundo (vazão; compute_ms).
+
+    0.0 quando não houve trabalho (gens_run == 0); nan só se houve trabalho
+    mas o tempo medido é zero (não deve ocorrer com resolução de 1 ns)."""
+    if t["gens_run"] == 0:
+        return 0.0
     if t["compute_ms"] <= 0:
         return float("nan")
     return t["w"] * t["h"] * t["gens_run"] / (t["compute_ms"] * 1e3)

@@ -23,6 +23,7 @@ tests/run_tests.sh     testes com padrões conhecidos + comparação com o orác
 tests/validate.sh      validação cruzada referência x candidata (checksum)
 tests/test_grid_io.c   testes unitários do header de I/O
 tests/test_timing.sh   verifica o contrato TIMING de qualquer simulador
+tests/test_timing_lib.py testes unitários do validador (inclui NaN/infinito)
 tools/timing_lib.py    parser/validador da linha TIMING (usado pelo benchmark e pelos testes)
 ```
 
