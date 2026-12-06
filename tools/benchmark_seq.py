@@ -129,13 +129,13 @@ def main():
             rates = [mcups(t) for t in ts]
             mean_t = statistics.mean(times)
             stdev_t = statistics.stdev(times) if len(times) > 1 else 0.0
-            times_str = ";".join(f"{t:.6f}" for t in times)
+            times_str = ";".join(f"{t:.9f}" for t in times)
 
             writer.writerow([n, args.gens, args.runs,
-                             f"{mean_t:.6f}", f"{stdev_t:.6f}",
-                             f"{min(times):.6f}", f"{max(times):.6f}", times_str,
-                             f"{statistics.median(times):.6f}",
-                             f"{statistics.mean(totals):.6f}",
+                             f"{mean_t:.9f}", f"{stdev_t:.9f}",
+                             f"{min(times):.9f}", f"{max(times):.9f}", times_str,
+                             f"{statistics.median(times):.9f}",
+                             f"{statistics.mean(totals):.9f}",
                              f"{statistics.mean(rates):.2f}", ts[0]["version"]])
             print(f"  computação: media={mean_t:.4f}s desvio={stdev_t:.4f}s "
                   f"mediana={statistics.median(times):.4f}s min={min(times):.4f}s "

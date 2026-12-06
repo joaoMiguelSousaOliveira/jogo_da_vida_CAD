@@ -11,7 +11,8 @@
  * (numa única linha). Campos extras opcionais vêm DEPOIS dos obrigatórios;
  * quem lê (tools/timing_lib.py) trata a linha como um dicionário key=value.
  *
- * Significado dos tempos (todos em milissegundos, relógio de parede):
+ * Significado dos tempos (todos em milissegundos, relógio de parede, impressos
+ * com 6 casas = resolução de 1 ns, para não zerar execuções muito curtas):
  *
  *   read_ms     leitura da entrada (disco -> memória do host); no MPI, inclui
  *               a distribuição das faixas entre os ranks
@@ -77,8 +78,8 @@ static inline void timing_print(FILE *f, const struct timing_report *t, const ch
     fprintf(f,
             "TIMING version=%s w=%" PRId32 " h=%" PRId32 " gens=%ld gens_run=%ld"
             " procs=%d threads=%d"
-            " read_ms=%.3f h2d_ms=%.3f compute_ms=%.3f d2h_ms=%.3f"
-            " write_ms=%.3f total_ms=%.3f%s%s\n",
+            " read_ms=%.6f h2d_ms=%.6f compute_ms=%.6f d2h_ms=%.6f"
+            " write_ms=%.6f total_ms=%.6f%s%s\n",
             t->version, t->w, t->h, t->gens, t->gens_run, t->procs, t->threads,
             t->read_ms, t->h2d_ms, t->compute_ms, t->d2h_ms, t->write_ms,
             t->total_ms, (extra && *extra) ? " " : "", (extra && *extra) ? extra : "");

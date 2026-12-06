@@ -41,10 +41,10 @@ $(BIN) lib:
 
 test: all
 	./tests/run_tests.sh
-	SIM=./bin/life_seq ./tests/test_timing.sh
+	SIM="$${SIM:-./bin/life_seq}" ./tests/test_timing.sh
 
 # Contrato de medição (include/timing.h) de qualquer simulador:
-#   make test-timing SIM="./bin/life_cuda"
+#   make test-timing SIM="./bin/life_cuda"     (a CUDA só passa após o PR 4)
 SIM ?= ./bin/life_seq
 test-timing: all
 	SIM="$(SIM)" ./tests/test_timing.sh

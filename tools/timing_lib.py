@@ -105,7 +105,7 @@ def _main(argv):
         if k not in t or not _equal(t[k], v):
             print(f"TIMING: esperado {k}={v}, obtido {t.get(k)!r}", file=sys.stderr)
             return 1
-    print(f"ok version={t['version']} compute_ms={t['compute_ms']:.3f} mcups={mcups(t):.1f}")
+    print(f"ok version={t['version']} compute_ms={t['compute_ms']:.6f} mcups={mcups(t):.1f}")
     return 0
 
 
