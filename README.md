@@ -8,6 +8,7 @@ Este README descreve a **infraestrutura comum de dados e validação**
 
 ```
 include/grid_io.h      header comum de I/O (formato grid.bin, checksum, partição em faixas)
+include/timing.h       contrato de medição: relógio e linha TIMING (todas as versões)
 common/grid_io.c       implementação (também empacotada em lib/libgridio.a)
 tools/gen_soup.c       gerador de sopa aleatória com semente fixa
 tools/rle2grid.c       conversor de padrões RLE (LifeWiki/Golly) -> grid.bin
@@ -21,6 +22,8 @@ patterns/fetch_large.sh baixa e converte o OTCA metapixel (demonstração)
 tests/run_tests.sh     testes com padrões conhecidos + comparação com o oráculo
 tests/validate.sh      validação cruzada referência x candidata (checksum)
 tests/test_grid_io.c   testes unitários do header de I/O
+tests/test_timing.sh   verifica o contrato TIMING de qualquer simulador
+tools/timing_lib.py    parser/validador da linha TIMING (usado pelo benchmark e pelos testes)
 ```
 
 ## Compilação
@@ -55,10 +58,43 @@ SIM=./bin/life_seq make test
 tests/validate.sh ./bin/life_seq ./bin/life_ref 100 1024 4096
 ```
 
-## Benchmark e gráficos (versão sequencial)
+## Contrato de medição (linha `TIMING`)
+
+Todas as versões imprimem **no stderr exatamente uma linha** `TIMING` (formato e regras
+completos em `include/timing.h`); o stdout continua só com `checksum <hex>`:
+
+```
+TIMING version=seq w=1024 h=1024 gens=100 gens_run=100 procs=1 threads=1 read_ms=.. h2d_ms=..
+       compute_ms=.. d2h_ms=.. write_ms=.. total_ms=..   [extras opcionais key=value]
+```
+
+| Campo | Significado |
+|---|---|
+| `compute_ms` | **só o laço de gerações** (no MPI inclui halo e redução; em GPU, após sincronizar). É a base de speedup e eficiência |
+| `h2d_ms` / `d2h_ms` | cópias host↔dispositivo (0 em versões de CPU) |
+| `read_ms` / `write_ms` | I/O de arquivo (no MPI, inclui scatter/gather) |
+| `total_ms` | início ao fim do programa |
+| `procs` / `threads` | processos MPI e threads OpenMP (1 quando não se aplica) |
+
+No MPI só o rank 0 imprime e `compute_ms` é o **máximo** entre os ranks. Para comparar versões
+use sempre `compute_ms` (e mostre `h2d_ms + d2h_ms` à parte nas versões com GPU). Para uma
+medida independente do tamanho, `tools/timing_lib.py` calcula **MCUPS** (milhões de células
+atualizadas por segundo): `w·h·gens_run / compute_ms / 1000`.
 
 ```bash
-# Benchmark completo (padrão: 128..4096, 100 gens, 5 runs → CSV em results/sequencial/)
+make test-timing                              # valida o contrato da life_seq
+make test-timing SIM="./bin/life_cuda"        # ... ou de outra versão
+SIM="mpirun -np 4 ./bin/life_mpi_omp" tests/test_timing.sh
+```
+
+## Benchmark e gráficos (versão sequencial)
+
+O benchmark lê `compute_ms` da linha `TIMING`, ou seja, mede só a computação (sem
+I/O nem início de processo). Descarta `BENCH_WARMUP` execuções (cache de página, frequência
+da CPU) antes de medir, e imprime a máquina usada.
+
+```bash
+# Benchmark completo (padrão: 128..4096, 100 gens, 1 aquecimento + 5 runs → CSV em results/sequencial/)
 make bench
 
 # Personalizado
@@ -69,9 +105,13 @@ make bench-plot
 ```
 
 Variáveis de benchmark:
-- `BENCH_SIZES` — tamanhos N×N (padrão: `128 256 512 1024 2048 4096`)
-- `BENCH_GENS`  — gerações por execução (padrão: `100`)
-- `BENCH_RUNS`  — execuções por tamanho para média/desvio (padrão: `5`)
+- `BENCH_SIZES`  — tamanhos N×N (padrão: `128 256 512 1024 2048 4096`)
+- `BENCH_GENS`   — gerações por execução (padrão: `100`)
+- `BENCH_RUNS`   — execuções medidas por tamanho (padrão: `5`)
+- `BENCH_WARMUP` — execuções de aquecimento descartadas (padrão: `1`)
+
+Colunas do CSV: `tempo_*_s` são tempos de **computação**; além de média, desvio, mínimo e
+máximo há `tempo_mediana_s`, `tempo_total_medio_s` (com I/O) e `mcups_medio`.
 
 ## Versão CUDA
 

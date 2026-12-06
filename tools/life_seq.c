@@ -6,10 +6,14 @@
  * Interface exigida pelos testes:
  *   <simulador> <entrada.bin> <saida.bin> <geracoes>
  * Roda exatamente <geracoes> gerações e grava a grade final em <saida.bin>.
- * Imprime o checksum FNV-1a 64-bit da grade final no stdout.
+ * Imprime o checksum FNV-1a 64-bit da grade final no stdout e uma linha TIMING
+ * no stderr (contrato em include/timing.h). compute_ms mede só o laço de
+ * gerações, sem I/O.
  */
 #define _FILE_OFFSET_BITS 64
+#define _POSIX_C_SOURCE 200809L   /* clock_gettime com -std=c11 */
 #include "grid_io.h"
+#include "timing.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -59,6 +63,8 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    const double t_start = timing_now_ms();
+
     long gens = strtol(argv[3], NULL, 10);
     if (gens < 0) {
         fprintf(stderr, "geracoes deve ser >= 0\n");
@@ -67,7 +73,9 @@ int main(int argc, char **argv)
 
     int32_t w, h;
     uint8_t *cur;
+    double t0 = timing_now_ms();
     int err = grid_read(argv[1], &w, &h, &cur);
+    const double read_ms = timing_now_ms() - t0;
     if (err) {
         fprintf(stderr, "%s: %s\n", argv[1], grid_strerror(err));
         return 1;
@@ -81,14 +89,18 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    t0 = timing_now_ms();
     for (long g = 0; g < gens; g++) {
         step(cur, nxt, w, h);
         uint8_t *tmp = cur;
         cur = nxt;
         nxt = tmp;
     }
+    const double compute_ms = timing_now_ms() - t0;
 
+    t0 = timing_now_ms();
     err = grid_write(argv[2], w, h, cur);
+    const double write_ms = timing_now_ms() - t0;
     if (err) {
         fprintf(stderr, "%s: %s\n", argv[2], grid_strerror(err));
         free(cur);
@@ -98,6 +110,15 @@ int main(int argc, char **argv)
 
     uint64_t csum = grid_checksum(cur, n);
     printf("checksum %016" PRIx64 "\n", csum);
+
+    struct timing_report rep = {
+        .version = "seq", .w = w, .h = h, .gens = gens, .gens_run = gens,
+        .procs = 1, .threads = 1,
+        .read_ms = read_ms, .h2d_ms = 0.0, .compute_ms = compute_ms,
+        .d2h_ms = 0.0, .write_ms = write_ms,
+        .total_ms = timing_now_ms() - t_start,
+    };
+    timing_print(stderr, &rep, NULL);
 
     free(cur);
     free(nxt);

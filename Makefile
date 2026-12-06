@@ -10,7 +10,7 @@
 #   gcc -Iinclude ... meu.c lib/libgridio.a     (ou compilar common/grid_io.c junto)
 
 CC      ?= gcc
-CFLAGS  ?= -O2 -Wall -Wextra -std=c11
+CFLAGS  ?= -O3 -Wall -Wextra -std=c11
 CPPFLAGS += -Iinclude
 
 BIN   := bin
@@ -22,7 +22,7 @@ SIZES ?= 1024 4096 8192 16384
 SEED  ?= 42
 DENS  ?= 0.35
 
-.PHONY: all test data clean bench bench-plot cuda
+.PHONY: all test test-timing data clean bench bench-plot cuda
 
 all: $(PROGS) $(LIB)
 
@@ -30,7 +30,7 @@ $(LIB): common/grid_io.c include/grid_io.h | lib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o lib/grid_io.o
 	ar rcs $@ lib/grid_io.o
 
-$(BIN)/%: tools/%.c common/grid_io.c include/grid_io.h | $(BIN)
+$(BIN)/%: tools/%.c common/grid_io.c include/grid_io.h include/timing.h | $(BIN)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< common/grid_io.c -o $@
 
 $(BIN)/test_grid_io: tests/test_grid_io.c common/grid_io.c include/grid_io.h | $(BIN)
@@ -41,6 +41,13 @@ $(BIN) lib:
 
 test: all
 	./tests/run_tests.sh
+	SIM=./bin/life_seq ./tests/test_timing.sh
+
+# Contrato de medição (include/timing.h) de qualquer simulador:
+#   make test-timing SIM="./bin/life_cuda"
+SIM ?= ./bin/life_seq
+test-timing: all
+	SIM="$(SIM)" ./tests/test_timing.sh
 
 data: $(BIN)/gen_soup
 	@mkdir -p data; for n in $(SIZES); do \
@@ -48,13 +55,15 @@ data: $(BIN)/gen_soup
 	  [ -f $$f ] || $(BIN)/gen_soup -n $$n -d $(DENS) -s $(SEED) -o $$f; \
 	done
 
-# Benchmark da versão sequencial (CSV em results/sequencial/)
+# Benchmark da versão sequencial (CSV em results/sequencial/).
+# Mede compute_ms (sem I/O) da linha TIMING; BENCH_WARMUP execuções são descartadas.
 BENCH_SIZES ?= 128 256 512 1024 2048 4096
 BENCH_GENS  ?= 100
 BENCH_RUNS  ?= 5
+BENCH_WARMUP ?= 1
 
 bench: $(BIN)/life_seq
-	python3 tools/benchmark_seq.py -s $(BENCH_SIZES) -g $(BENCH_GENS) -r $(BENCH_RUNS)
+	python3 tools/benchmark_seq.py -s $(BENCH_SIZES) -g $(BENCH_GENS) -r $(BENCH_RUNS) -w $(BENCH_WARMUP)
 
 # Gráficos a partir do CSV (PNGs em results/sequencial/)
 bench-plot:
