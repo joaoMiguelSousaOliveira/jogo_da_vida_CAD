@@ -1,32 +1,68 @@
-#!/bin/bash
+#!/bin/bash -l
 # Experimentos de CPU (escalabilidade forte e fraca) no NPAD.
 #
-#   sbatch jobs/npad_cpu.sbatch                       (na raiz do repositório)
+#   sbatch jobs/npad_cpu.sbatch                                   (na raiz do repositório)
+#   sbatch --export=ALL,EXP_PROFILE=teste jobs/npad_cpu.sbatch     ensaio curto (minutos)
 #   sbatch --export=ALL,EXP_ARGS="--suite strong" jobs/npad_cpu.sbatch
 #
-# A CONFIRMAR no NPAD antes do primeiro uso: nome da partição, limite de tempo da
-# fila e nomes dos módulos (ver `module avail`). O nó precisa ser EXCLUSIVO: outra
-# carga no mesmo nó invalida a escalabilidade.
+# Nó amd-512: 2 x AMD de 64 núcleos (128 físicos, 256 com SMT), 512 GB. --exclusive: outra
+# carga no mesmo nó invalida a escalabilidade. A QOS da conta (preempt) permite que o
+# job seja interrompido; o raw.csv é gravado a cada execução, então o que rodou fica.
+# "#!/bin/bash -l": o `module` do NPAD (Lmod) só existe em shell de login.
+# A conta SLURM NÃO fica no repositório: defina SBATCH_ACCOUNT no ~/.bashrc do NPAD
+# (ou passe sbatch -A <conta>). Ver a seção NPAD do README.
 #SBATCH --job-name=life-cpu
-#SBATCH --partition=CONFIRMAR        # A CONFIRMAR: o sbatch recusa até trocar
+#SBATCH --partition=amd-512
 #SBATCH --nodes=1
+#SBATCH --ntasks-per-node=128        # slots do mpirun = núcleos físicos
 #SBATCH --exclusive
-#SBATCH --time=04:00:00              # A CONFIRMAR (limite da fila)
+#SBATCH --time=12:00:00
 #SBATCH --output=life-cpu-%j.out
 
 set -euo pipefail
-cd "${SLURM_SUBMIT_DIR:-.}"
+SUBMIT="${SLURM_SUBMIT_DIR:-$PWD}"
 
-# module purge
-# module load gcc/XX openmpi/YY       # A CONFIRMAR: os mesmos usados no `make mpi`
+# Não há `git` nos nós de computação: o commit vem direto de .git, para o meta.json; se a
+# árvore tinha mudanças não commitadas fica "desconhecido" (EXP_DIRTY=0/1 no sbatch informa).
+head_ref="$(cat "$SUBMIT/.git/HEAD")"
+if [[ $head_ref == ref:* ]]; then
+    ref="${head_ref#ref: }"
+    EXP_COMMIT="$(cat "$SUBMIT/.git/$ref" 2>/dev/null ||
+                  awk -v r="$ref" '$2 == r { print $1 }' "$SUBMIT/.git/packed-refs" 2>/dev/null || true)"
+else
+    EXP_COMMIT="$head_ref"
+fi
+export EXP_COMMIT
 
-# Compila no nó de computação (o binário fica com as instruções desta CPU só se
-# OPT=-march=native for passado; o padrão é portátil).
-make && make mpi
+# Cópia de trabalho própria deste job: jobs simultâneos não apagam o bin/ um do outro.
+# results/ e data/ continuam compartilhados (sopas e cache de referência são gravados de
+# forma atômica).
+WORK="$SUBMIT/.work/${SLURM_JOB_ID:-$$}"
+mkdir -p "$WORK" "$SUBMIT/results" "$SUBMIT/data"
+trap 'rm -rf "$WORK"' EXIT
+shopt -s dotglob
+for e in "$SUBMIT"/*; do
+    case "${e##*/}" in
+        .git | .work | results | data | bin | lib | .venv | life-*.out) ;;
+        *) cp -a "$e" "$WORK/" ;;
+    esac
+done
+ln -s "$SUBMIT/results" "$WORK/results"
+ln -s "$SUBMIT/data" "$WORK/data"
+cd "$WORK"
+echo "commit ${EXP_COMMIT:0:7}, nó $(hostname -s), cópia em $WORK"
 
-# srun em vez de mpirun: o SLURM já reservou o nó e conhece o cpuset; cada rank
-# fica preso a {threads} núcleos. Para usar o mpirun do Open MPI, troque por
-#   --mpi-launch "mpirun -np {procs} --map-by slot:PE={threads} --bind-to core"
-python3 tools/run_experiments.py --suite strong weak \
-    --mpi-launch "srun -n {procs} -c {threads} --cpu-bind=cores" \
+# Testado no nó de login em 07/12/2026. O Open MPI 5.0.10 do NPAD não linka (falta a
+# libxpmem); o 4.1.8 é da mesma série usada no desenvolvimento (4.1.6).
+module purge
+module load compilers/gnu/14.2.0 libraries/openmpi/4.1.8-gnu8 softwares/python/3.13.7-gnu8
+
+# Compila no nó de computação (cópia limpa: nada de binário antigo).
+make
+make mpi
+make deps || true
+
+# mpirun do Open MPI dentro da alocação: cada rank preso a {threads} núcleos físicos.
+python3 tools/run_experiments.py --profile "${EXP_PROFILE:-completa}" --suite strong weak \
+    --mpi-launch "mpirun -np {procs} --map-by slot:PE={threads} --bind-to core" \
     ${EXP_ARGS:-}

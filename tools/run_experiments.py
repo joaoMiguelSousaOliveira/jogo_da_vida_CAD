@@ -136,6 +136,17 @@ def cmd_out(cmd):
         return None
 
 
+def git_info():
+    """(commit, dirty). Sem `git` (nós de computação do NPAD), o job exporta EXP_COMMIT e
+    EXP_DIRTY, lidos do repositório no nó de login; dirty fica None se ninguém souber."""
+    commit = cmd_out(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
+    status = cmd_out(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"])
+    if commit and len(commit) == 40 and status is not None:
+        return commit, bool(status)
+    dirty = {"1": True, "0": False}.get(os.environ.get("EXP_DIRTY", ""))
+    return os.environ.get("EXP_COMMIT") or None, dirty
+
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -153,7 +164,7 @@ def machine_meta(args, ncores, cpus, inputs, mpi_launch):
                 break
     except OSError:
         pass
-    status = cmd_out(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"])
+    commit, dirty = git_info()
     first = lambda s: s.splitlines()[0] if s else None  # noqa: E731
     last = lambda s: s.splitlines()[-1] if s else None  # noqa: E731
     return {
@@ -178,8 +189,8 @@ def machine_meta(args, ncores, cpus, inputs, mpi_launch):
         "build_make_n": cmd_out(["make", "-C", str(ROOT), "--no-print-directory", "-n", "-B",
                           "bin/life_seq", "bin/life_mpi_omp", "bin/life_omp_gpu",
                           "bin/life_cuda"]),
-        "commit": cmd_out(["git", "-C", str(ROOT), "rev-parse", "HEAD"]),
-        "dirty": bool(status),
+        "commit": commit,
+        "dirty": dirty,
         "density": DENSITY,
         "seed": SEED,
         "inputs": inputs,
@@ -209,9 +220,16 @@ def soup(w, h):
     f = DATA / (f"soup_{w}.bin" if w == h else f"soup_{w}x{h}.bin")
     if not f.exists():
         DATA.mkdir(exist_ok=True)
-        subprocess.run([str(BIN / "gen_soup"), "-n", str(w), "-H", str(h), "-d", str(DENSITY),
-                        "-s", str(SEED), "-o", str(f)],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Gera num temporário e renomeia (atômico): dois jobs que compartilham data/ nunca
+        # leem um arquivo pela metade. Se os dois gerarem, o conteúdo é idêntico.
+        tmp = f.with_name(f"{f.name}.tmp{os.getpid()}")
+        try:
+            subprocess.run([str(BIN / "gen_soup"), "-n", str(w), "-H", str(h), "-d",
+                            str(DENSITY), "-s", str(SEED), "-o", str(tmp)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            os.replace(tmp, f)
+        finally:
+            tmp.unlink(missing_ok=True)
     return f
 
 
@@ -293,8 +311,18 @@ class Runner:
             self.say(f"  referência: life_seq {w}x{h} gens={gens}")
             _, cks, _ = self.run_once("seq", inp, w, h, gens)
             self.refs[key] = cks
-            self.ref_path.write_text(json.dumps(self.refs, indent=1, sort_keys=True) + "\n")
+            self.save_refs()
         return self.refs[key]
+
+    def save_refs(self):
+        """Grava o cache juntando o que outro job tenha gravado (temporário + rename)."""
+        try:
+            self.refs = {**json.loads(self.ref_path.read_text()), **self.refs}
+        except (OSError, ValueError):
+            pass
+        tmp = self.ref_path.with_name(f"{self.ref_path.name}.tmp{os.getpid()}")
+        tmp.write_text(json.dumps(self.refs, indent=1, sort_keys=True) + "\n")
+        os.replace(tmp, self.ref_path)
 
     def config(self, suite, version, w, h, gens, procs=1, threads=1, halo=""):
         inp = soup(w, h)
