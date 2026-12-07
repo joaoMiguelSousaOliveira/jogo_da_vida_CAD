@@ -22,6 +22,11 @@ if [ ! -x "$CUDA" ]; then
     exit 2
 fi
 
+# Um LIFE_REDUCE_EVERY herdado do ambiente (vazio ou inválido num script de job)
+# faria o simulador sair com erro de uso em testes que não têm nada a ver com
+# ele. Os casos que precisam de um valor passam o seu explicitamente.
+unset LIFE_REDUCE_EVERY
+
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
