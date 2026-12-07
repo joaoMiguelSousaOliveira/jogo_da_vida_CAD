@@ -40,6 +40,11 @@ if [ ! -x "$MPI_BIN" ]; then
     exit 2
 fi
 
+# Um LIFE_REDUCE_EVERY herdado do ambiente (vazio ou inválido num script de job)
+# faria o simulador sair com erro de uso em testes que não têm nada a ver com
+# ele. Os casos que precisam de um valor passam o seu explicitamente.
+unset LIFE_REDUCE_EVERY
+
 if ! timeout -k 1 5 true 2>/dev/null; then
     echo "esta suite precisa do 'timeout' do coreutils (com a opcao -k)" >&2
     exit 2
