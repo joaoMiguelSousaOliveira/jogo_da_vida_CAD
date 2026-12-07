@@ -27,8 +27,48 @@ tests/test_timing_lib.py testes unitários do validador (inclui NaN/infinito)
 tools/timing_lib.py    parser/validador da linha TIMING (usado pelo benchmark e pelos testes)
 tools/run_experiments.py matriz de experimentos (escalabilidade forte/fraca e GPU) -> CSV
 tests/test_experiments.sh testes do script de experimentos
+tools/plot_experiments.py gráficos (PNG/SVG/PDF) e tabelas Markdown de uma rodada
+tests/test_plots.sh    testes do script de gráficos
+tools/check_deps.sh    confere os pré-requisitos (make deps)
 jobs/npad_*.sbatch     jobs SLURM dos experimentos no NPAD (CPU e GPU)
 ```
+
+## Pré-requisitos
+
+`make deps` confere tudo abaixo e diz o que falta e como instalar (Ubuntu/Debian). Só o básico é
+obrigatório; cada parte opcional afeta apenas os alvos da sua linha.
+
+| Parte | Precisa de | Pacote (Ubuntu) | Alvos |
+| --- | --- | --- | --- |
+| Básico | `make`, `gcc` (C11), `python3` ≥ 3.8, `timeout` do coreutils GNU | `make gcc python3 coreutils` | `make`, `make test`, `make data`, `make bench` |
+| Sanitizers | libasan e libubsan do gcc | `libasan8 libubsan1` | `make test-asan` |
+| MPI + OpenMP | `mpicc` e `mpirun` **da mesma** implementação; `taskset` | `openmpi-bin libopenmpi-dev util-linux` | `make mpi`, `make test-mpi`, `make experiments` (strong, weak) |
+| CUDA | `nvcc` ≥ 11.0 (sm_80), GPU NVIDIA com driver, compilador host aceito pelo `nvcc` | `nvidia-cuda-toolkit` (ou o toolkit da NVIDIA) | `make cuda`, `make test-cuda`, `make experiments` (gpu) |
+| OpenMP em GPU | gcc com offload nvptx **da mesma versão** do gcc usado | `gcc-15-offload-nvptx` (com `OMPGPU_CC=gcc-15` se o `gcc` padrão for outro) | `make omp-gpu`, `make test-omp-gpu`, `make experiments` (gpu) |
+| Gráficos | `matplotlib` ≥ 3.5 | `python3-matplotlib`, ou `pip install -r requirements.txt` num `.venv/` | `make plots`, `make test-plots`, `make bench-plot` |
+
+Configuração em que tudo foi desenvolvido e testado (`make deps` nesta máquina):
+
+| Ferramenta | Versão |
+| --- | --- |
+| Sistema | Windows + WSL2, Ubuntu 26.04 |
+| gcc / make / Python | 15.2 / 4.4.1 / 3.14 |
+| Open MPI | 4.1.6, compilado em `~/.local/openmpi` (`--disable-mpi-fortran`); use `MPICC=$HOME/.local/openmpi/bin/mpicc` ou ponha o `bin/` dele no `PATH` |
+| CUDA | 12.4 (`nvidia-cuda-toolkit`), driver 621.40, RTX 2060 SUPER (sm_75) |
+| Offload OpenMP | `gcc-15-offload-nvptx` 15.2 |
+| matplotlib | 3.10 (`python3-matplotlib`) |
+
+Observações:
+
+- **WSL2:** o driver da GPU é o do **Windows** (não instale driver NVIDIA dentro do WSL); o
+  `nvidia-smi` do WSL já deve listar a GPU. Para `sudo` sem terminal interativo, rode a partir do
+  Windows: `wsl -u root -- apt install -y <pacotes>`. O Nsight Compute (`ncu`) precisa que os
+  contadores de desempenho sejam liberados no Painel de Controle da NVIDIA, no Windows.
+- **`nvcc` e gcc novo:** se o `nvcc` recusar o `g++` padrão, use um mais antigo:
+  `make cuda CUDA_CCBIN=g++-13` (`sudo apt install g++-13`).
+- **`python3 -m venv` falha** sem o pacote `python3-venv`; o `python3-matplotlib` do sistema
+  dispensa o venv (o Makefile usa o `.venv/` se ele existir e o `python3` do sistema se não).
+- **NPAD:** compiladores e MPI vêm de `module load` (a confirmar); ver os `jobs/*.sbatch`.
 
 ## Compilação
 
@@ -43,6 +83,7 @@ make omp-gpu && make test-omp-gpu   # OpenMP em GPU (precisa de compilador com o
 make data                    # gera data/soup_{1024,4096,8192,16384}.bin (d=0.35, semente 42)
 make data SIZES=32768        # 32768² (1 GiB) se houver disco/memória
 make experiments             # matriz de experimentos (ver "Experimentos")
+make plots                   # gráficos e tabelas da última rodada (ver "Gráficos e tabelas")
 ```
 
 ## Versão sequencial (baseline oficial de speedup)
@@ -498,6 +539,40 @@ Custo de referência: a matriz padrão completa (119 configurações, 1 + 5 exec
 34 min numa máquina com Ryzen 5 5500 (6 núcleos) e RTX 2060 SUPER, dos quais a maior parte
 foi a suíte `gpu` em 32768² com 1000 gerações. A matriz `--quick` leva cerca de 10 s.
 
+## Gráficos e tabelas
+
+`tools/plot_experiments.py` lê uma rodada de `results/experimentos/` (só execuções com
+`checksum_ok=1`) e grava figuras e tabelas em `<rodada>/figuras/`. Mediana e desvio são
+recalculados do `raw.csv`.
+
+```bash
+make plots                                                   # rodada mais recente (sem _quick)
+make plots PLOT_RUN=results/experimentos/<rodada>            # uma rodada específica
+make plots PLOT_ARGS="--format png svg"                      # também SVG (ou pdf)
+make plots PLOT_ARGS="--transfer-version omp_gpu"            # transferência do OpenMP-GPU
+```
+
+| Figura | O que mostra |
+| --- | --- |
+| `strong_tempo` | `compute` contra núcleos, um painel por N, com a sequencial como referência (barra de erro = desvio) |
+| `strong_speedup` / `strong_eficiencia` | speedup sobre a sequencial e eficiência (speedup / núcleos): MPI puro (c×1), OpenMP puro (1×c) e ideal |
+| `strong_heatmap` | speedup de cada divisão P×T no maior N |
+| `halo_comm` | `comm_ms` com halo `overlap` contra `sendrecv`, no maior N |
+| `weak_eficiencia` | eficiência fraca T(1×1) / T(c) |
+| `gpu_tempo` / `gpu_mcups` | `compute` e vazão contra N, um painel por número de gerações (OpenMP-GPU, CUDA e sequencial) |
+| `gpu_speedup` | speedup sobre a sequencial, só do cálculo e com h2d + d2h |
+| `gpu_transferencia` | fração do tempo em h2d / cálculo / d2h, por N e gerações |
+
+`tabelas.md` traz as mesmas grandezas em Markdown (vírgula decimal), prontas para os slides: por N
+na escalabilidade forte (com speedup também sobre o MPI 1×1), fraca, halo e GPU por gerações.
+
+Definições: speedup = T_seq / T com a mediana de `compute_ms` (sem I/O) e a `life_seq` medida na
+mesma suíte, N e gerações; eficiência = speedup / (P × T). Sem extrapolação: o speedup da GPU só
+existe nas gerações em que a sequencial foi medida (`--gpu-seq-gens`, padrão 100); nas outras a
+tabela mostra "—". Cada figura leva no rodapé a rodada, o commit e a máquina de onde saiu; cada
+versão tem sempre a mesma cor (no máximo três cores por figura, de uma paleta validada para
+daltonismo), a sequencial é cinza e os rótulos de fim de linha trazem o nome da série.
+
 ## Limites
 
 Há três limites diferentes, com origens diferentes. Para os tamanhos do projeto
@@ -640,6 +715,7 @@ make test-cuda                                    # CUDA: corretude, TIMING, ext
 make test-mpi                                     # MPI: matriz P x T x halo, TIMING, erros (Open MPI)
 make test-omp-gpu                                 # OpenMP-GPU: corretude, TIMING, "rodou na GPU"
 make test-experiments                             # script de experimentos: --quick e erros detectados
+make test-plots                                   # gráficos: contas conferidas numa rodada sintética
 SIM="mpirun -np 1 ./bin/life_mpi_omp" tests/run_tests.sh   # P > 1: use make test-mpi (h >= P)
 ```
 
