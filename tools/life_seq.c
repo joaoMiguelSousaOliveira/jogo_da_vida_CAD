@@ -1,5 +1,8 @@
 /*
- * life_seq — Versão sequencial baseline do Jogo da Vida (B3/S23, Moore, toroidal).
+ * life_seq — Versão sequencial (baseline oficial de speedup) do Jogo da Vida
+ * (B3/S23, Moore, toroidal). Um único thread; o kernel (life_kernel.h) é
+ * escrito para o compilador vetorizar (SIMD dentro de um core). O oráculo de
+ * corretude continua sendo o bin/life_ref, ingênuo de propósito.
  *
  * Uso: life_seq entrada.bin saida.bin geracoes
  *
@@ -13,6 +16,7 @@
 #define _FILE_OFFSET_BITS 64
 #define _POSIX_C_SOURCE 200809L   /* clock_gettime com -std=c11 */
 #include "grid_io.h"
+#include "life_kernel.h"
 #include "timing.h"
 
 #include <inttypes.h>
@@ -20,39 +24,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Conta vizinhos vivos para a célula (i, j) com fronteira toroidal.
- * A grade é armazenada em row-major: índice = i * w + j. */
-static inline int count_neighbors(const uint8_t *grid, int32_t w, int32_t h,
-                                  int32_t i, int32_t j)
-{
-    int n = 0;
-    int32_t im1 = (i == 0) ? h - 1 : i - 1;
-    int32_t ip1 = (i + 1 == h) ? 0 : i + 1;
-    int32_t jm1 = (j == 0) ? w - 1 : j - 1;
-    int32_t jp1 = (j + 1 == w) ? 0 : j + 1;
-
-    n += grid[(size_t)im1 * w + jm1];
-    n += grid[(size_t)im1 * w + j];
-    n += grid[(size_t)im1 * w + jp1];
-    n += grid[(size_t)i  * w + jm1];
-    n += grid[(size_t)i  * w + jp1];
-    n += grid[(size_t)ip1 * w + jm1];
-    n += grid[(size_t)ip1 * w + j];
-    n += grid[(size_t)ip1 * w + jp1];
-
-    return n;
-}
-
-/* Executa uma geração: lê de src, escreve em dst. */
+/* Executa uma geração: lê de src, escreve em dst. O cálculo de cada linha está
+ * em life_kernel.h (compartilhado com as versões paralelas de CPU); aqui só se
+ * escolhe de onde vêm as linhas vizinhas, com wrap toroidal em i. */
 static void step(const uint8_t *src, uint8_t *dst, int32_t w, int32_t h)
 {
     for (int32_t i = 0; i < h; i++) {
-        size_t row_base = (size_t)i * w;
-        for (int32_t j = 0; j < w; j++) {
-            int n = count_neighbors(src, w, h, i, j);
-            uint8_t alive = src[row_base + j];
-            dst[row_base + j] = (n == 3) || (alive && n == 2);
-        }
+        const uint8_t *up  = src + (size_t)((i == 0) ? h - 1 : i - 1) * w;
+        const uint8_t *cur = src + (size_t)i * w;
+        const uint8_t *dn  = src + (size_t)((i + 1 == h) ? 0 : i + 1) * w;
+        life_row(up, cur, dn, dst + (size_t)i * w, w);
     }
 }
 

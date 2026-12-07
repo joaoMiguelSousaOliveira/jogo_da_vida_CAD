@@ -32,32 +32,55 @@ tools/timing_lib.py    parser/validador da linha TIMING (usado pelo benchmark e 
 ```bash
 sudo apt install make        # se ainda não tiver
 make                         # ferramentas em bin/, biblioteca em lib/libgridio.a
-make test                    # roda todos os testes (usa life_ref como padrão)
+make test                    # testa a life_seq e o contrato TIMING (SIM=... para outra versão)
+make test-asan               # idem com AddressSanitizer + UBSan
 make data                    # gera data/soup_{1024,4096,8192,16384}.bin (d=0.35, semente 42)
 make data SIZES=32768        # 32768² (1 GiB) se houver disco/memória
 ```
 
-## Versão sequencial (baseline)
+## Versão sequencial (baseline oficial de speedup)
 
-A versão sequencial de referência está em `tools/life_seq.c` e compila para `bin/life_seq`.
+A versão sequencial está em `tools/life_seq.c` e compila para `bin/life_seq`. **É o denominador
+de todo speedup e eficiência do projeto**, então precisa ser um baseline justo: um único thread,
+mas com o kernel escrito para o compilador vetorizar (SIMD dentro de um core). O kernel fica em
+`include/life_kernel.h` e é compartilhado com as versões de CPU paralelas (o MPI+OpenMP reaproveita
+a mesma função de linha), de modo que a comparação mede paralelismo e não diferença de kernel. O
+oráculo `bin/life_ref` continua ingênuo de propósito, só para conferir corretude.
 
 ```bash
-# Compila (já incluso no `make` padrão)
-make
+make                                                       # compila (inclui life_seq)
+./bin/life_seq <entrada.bin> <saida.bin> <geracoes>        # executa
+./bin/life_seq data/soup_1024.bin saida.bin 100            # exemplo
 
-# Executa diretamente
-./bin/life_seq <entrada.bin> <saida.bin> <geracoes>
-
-# Exemplos:
-./bin/life_seq data/soup_1024.bin saida.bin 100
-./bin/life_seq data/soup_4096.bin out.bin 50
-
-# Testes de corretude (45 testes)
-SIM=./bin/life_seq make test
-
-# Validação cruzada vs oráculo
-tests/validate.sh ./bin/life_seq ./bin/life_ref 100 1024 4096
+make test                                                  # 46 testes de corretude + contrato TIMING
+make test-asan                                             # idem sob AddressSanitizer + UBSan
+tests/validate.sh ./bin/life_seq ./bin/life_ref 100 1024 4096   # validação cruzada vs oráculo
 ```
+
+**Por que o kernel é assim** (medido; `include/life_kernel.h` documenta cada decisão): o interior da
+linha não tem nenhum desvio (o wrap toroidal só é tratado nas colunas 0 e w−1) e a soma dos 8
+vizinhos é acumulada em `uint8_t`. Somar em `int` também vetoriza, mas em lanes de 32 bits, e roda
+~4x mais devagar.
+
+**Resultado** (MCUPS = milhões de células atualizadas por segundo; mediana de 6 execuções, 1
+aquecimento descartado; checksums idênticos nas três colunas em todos os tamanhos):
+
+| N (grade N×N) | gerações | baseline anterior | **novo** (`-O3`) | novo + `-march=native` |
+|---:|---:|---:|---:|---:|
+| 256 | 4577 | 516 | **7654** (14,8x) | 7216 |
+| 1024 | 286 | 414 | **8128** (19,6x) | 8591 |
+| 2048 | 71 | 354 | **8654** (24,5x) | 9133 |
+| 4096 | 17 | 233 | **5435** (23,3x) | 6594 |
+
+Medido numa VM de 1 vCPU (Xeon 2,3 GHz, SSE2/AVX2 disponíveis) cujo L3 reportado é de 504 MiB:
+**até N=4096 tudo cabe em cache**, então os números absolutos são otimistas frente a um nó em que a
+grade vem da DRAM. O ganho relativo é o dado útil; refaça a tabela no ambiente de execução
+(`make bench`) antes de usá-la nos slides.
+
+**Flags:** o padrão é `-O3` (alvo `x86-64` genérico, vetores de 16 bytes). `-march=native` rende
+pouco a mais aqui e **não é padrão**: um binário compilado no nó de login pode não rodar no nó de
+computação. Para uso local: `make clean && make OPT=-march=native`. A auto-vetorização do compilador
+é aceita como parte do baseline de um único thread e deve ser citada no relatório.
 
 ## Contrato de medição (linha `TIMING`)
 
@@ -278,8 +301,9 @@ que `floor(d·2^32)`. A grade é gravada linha a linha, então 32768² não exig
 ## Testes e validação
 
 ```bash
-make test                                         # testa o oráculo + ferramentas
-SIM=./bin/life_seq tests/run_tests.sh             # testa a versão sequencial
+make test                                         # testa a life_seq + contrato TIMING
+tests/run_tests.sh                                # sem SIM: testa o oráculo bin/life_ref
+make test-asan                                    # life_seq sob AddressSanitizer + UBSan
 SIM="mpirun -np 4 ./bin/life_mpi" tests/run_tests.sh
 ```
 
@@ -293,10 +317,16 @@ O `run_tests.sh` verifica:
    (inclusive começando no canto e em grade não quadrada 40×24, que pega
    troca de largura/altura);
 5. **Gosper glider gun**: população 36 + 5k na geração 30k;
-6. comparação bit a bit com o oráculo em sopas de tamanhos ímpares e não quadrados.
+6. comparação bit a bit com o oráculo em sopas de tamanhos ímpares e não quadrados;
+7. **kernel vetorizado**: 180 casos (larguras 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65
+   e 100 × alturas 1, 2, 3, 5, 8 × 1 e 4 gerações) idênticos ao oráculo; cobre as bordas, o resto do
+   laço vetorizado e as linhas repetidas de h = 1 e h = 2.
 
 A bateria foi conferida com simuladores propositalmente errados (sem
-fronteira toroidal; regra B36/S23): ambos são reprovados.
+fronteira toroidal; regra B36/S23): ambos são reprovados. O kernel da `life_seq` também foi
+submetido a teste de mutação (borda esquerda/direita sem wrap, regra B3/S3, vizinho faltando ou
+trocado, colunas não calculadas): todos reprovados. Uma leitura 1 byte além da linha não altera a
+saída e só é pega pelo `make test-asan`.
 
 **Validação cruzada** (decisão da 2ª reunião: nenhuma versão está pronta sem
 passar no checksum contra a sequencial):

@@ -163,6 +163,28 @@ for spec in 64x64:1 97x61:37 33x128:100 200x3:25; do
 done
 
 # ------------------------------------------------------------------
+echo "[7] Kernel vetorizado: grades estreitas e larguras em torno dos limites de SIMD"
+# O interior do kernel e vetorizado; erros de borda, de resto do laco vetorizado e
+# de aliasing (h == 1 e h == 2 repetem linhas) so aparecem com larguras/alturas
+# pequenas ou perto de multiplos de 8/16/32. Compara bit a bit com o oraculo.
+narrow_total=0; narrow_bad=0
+for w in 1 2 3 4 5 7 8 9 15 16 17 31 32 33 63 64 65 100; do
+    for h in 1 2 3 5 8; do
+        "$B/gen_soup" -n "$w" -H "$h" -d 0.45 -s $((w * 31 + h)) -o "$TMP/nsoup.bin" 2>/dev/null
+        for gens in 1 4; do
+            narrow_total=$((narrow_total + 1))
+            "$B/life_ref" "$TMP/nsoup.bin" "$TMP/nref.bin" "$gens" > /dev/null
+            if ! sim "$TMP/nsoup.bin" "$TMP/nout.bin" "$gens" || ! same "$TMP/nref.bin" "$TMP/nout.bin"; then
+                narrow_bad=$((narrow_bad + 1))
+                echo "        diverge do oraculo: ${w}x${h}, $gens geracao(oes)"
+            fi
+        done
+    done
+done
+[ "$narrow_bad" = 0 ] && ok "$narrow_total casos (18 larguras x 5 alturas x 2 geracoes) identicos ao oraculo" \
+                      || bad "grades estreitas: $narrow_bad de $narrow_total divergem do oraculo"
+
+# ------------------------------------------------------------------
 echo
 echo "Resultado: $pass ok, $fail falha(s)"
 [ "$fail" -eq 0 ]
