@@ -371,8 +371,19 @@ checksum igual ao da sequencial em todas):
   estão bloqueados no WSL).
 - **Transferências:** `h2d`/`d2h` iguais às da CUDA (mesmo barramento, mesma quantidade de bytes).
 - Esse custo fixo é do runtime do compilador, não do OpenMP em si: outro compilador (por exemplo o
-  `nvc` do NVIDIA HPC SDK) pode ter um custo bem diferente. Não foi medido aqui; vale medir no
-  NPAD com o compilador disponível lá antes de tirar conclusões sobre OpenMP × CUDA.
+  `nvc` do NVIDIA HPC SDK) pode ter um custo bem diferente.
+- **A mesma diretiva rende muito diferente em cada compilador**, por isso o `step` tem duas formas
+  (`#ifdef __NVCOMPILER`). Medido em 07/12 (100 gerações, mediana de `compute_ms`):
+
+  | Diretiva | gcc-15, RTX 2060 SUPER, 8192² | `nvc` 24.11, A100, 8192² |
+  | --- | ---: | ---: |
+  | linhas em `teams distribute parallel for`, colunas em `simd` (forma do gcc) | **286 ms** | 1206 ms (mais lento que a sequencial) |
+  | `teams distribute parallel for collapse(2)` | 3277 ms | 95 ms |
+  | `teams loop collapse(2)` (forma do `nvc`) | — | **70 ms** (17× a sequencial; CUDA basic: 41 ms) |
+
+  O gcc espalha o `simd` interno pelas 32 threads de um warp; o `nvc` deixa cada thread com uma
+  linha inteira, a menos que os dois laços sejam juntados. Portabilidade de código não é
+  portabilidade de desempenho.
 
 ## Versão CUDA
 

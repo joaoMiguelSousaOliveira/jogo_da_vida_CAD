@@ -76,17 +76,35 @@ static int parse_nonneg(const char *s, long *out)
 }
 
 /* Uma geração no dispositivo: lê src, escreve dst (ponteiros de dispositivo).
- * Com `count`, devolve a população da nova grade; senão devolve 0. */
+ * Com `count`, devolve a população da nova grade; senão devolve 0.
+ *
+ * A mesma diretiva rende muito diferente em cada compilador, então há duas formas
+ * (medidas em 07/12, 100 gerações, mediana de compute_ms):
+ *  - gcc (offload nvptx): linhas em `teams distribute parallel for` e colunas em
+ *    `simd`, que o gcc espalha pelas 32 threads de um warp. Com collapse(2) o gcc
+ *    perde esse mapeamento e fica até 11x mais lento (8192², RTX 2060 SUPER: 286 ms
+ *    contra 3277 ms).
+ *  - nvc (NVIDIA HPC SDK): com a forma do gcc, cada thread percorre uma linha
+ *    inteira sozinha (8192², A100: 1206 ms, mais lento que a sequencial). Com
+ *    `teams loop collapse(2)` o nvc distribui as células entre blocos e threads como
+ *    o CUDA: 70 ms (17x). `distribute parallel for collapse(2)` dá 95 ms. */
 static uint64_t step(const uint8_t *src, uint8_t *dst, int32_t w, int32_t h,
                      int dev, int count)
 {
     uint64_t pop = 0;
     if (count) {
+#ifdef __NVCOMPILER
+#pragma omp target teams loop collapse(2) device(dev) \
+        is_device_ptr(src, dst) reduction(+ : pop) map(tofrom : pop)
+        for (int32_t i = 0; i < h; i++) {
+            for (int32_t j = 0; j < w; j++) {
+#else
 #pragma omp target teams distribute parallel for thread_limit(256) device(dev) \
         is_device_ptr(src, dst) reduction(+ : pop) map(tofrom : pop)
         for (int32_t i = 0; i < h; i++) {
 #pragma omp simd reduction(+ : pop)
             for (int32_t j = 0; j < w; j++) {
+#endif
                 const int32_t im1 = (i == 0) ? h - 1 : i - 1;
                 const int32_t ip1 = (i + 1 == h) ? 0 : i + 1;
                 const int32_t jm1 = (j == 0) ? w - 1 : j - 1;
@@ -102,11 +120,17 @@ static uint64_t step(const uint8_t *src, uint8_t *dst, int32_t w, int32_t h,
             }
         }
     } else {
+#ifdef __NVCOMPILER
+#pragma omp target teams loop collapse(2) device(dev) is_device_ptr(src, dst)
+        for (int32_t i = 0; i < h; i++) {
+            for (int32_t j = 0; j < w; j++) {
+#else
 #pragma omp target teams distribute parallel for thread_limit(256) device(dev) \
         is_device_ptr(src, dst)
         for (int32_t i = 0; i < h; i++) {
 #pragma omp simd
             for (int32_t j = 0; j < w; j++) {
+#endif
                 const int32_t im1 = (i == 0) ? h - 1 : i - 1;
                 const int32_t ip1 = (i + 1 == h) ? 0 : i + 1;
                 const int32_t jm1 = (j == 0) ? w - 1 : j - 1;

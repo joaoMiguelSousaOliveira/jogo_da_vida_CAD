@@ -170,9 +170,11 @@ def finish(fig, run, outdir, name, formats, title, legend_axes=None):
         h, l = legend_axes.get_legend_handles_labels()
         fig.legend(h, l, loc="upper left", ncol=len(l), bbox_to_anchor=(0.003, 1 - 0.5 / h_in),
                    handlelength=1.8, columnspacing=1.6)
-    from matplotlib.ticker import FuncFormatter
+    from matplotlib.ticker import FuncFormatter, ScalarFormatter
     for ax in fig.axes:
-        if ax.get_yscale() == "linear" and ax.get_label() != "<colorbar>":
+        # só o formatador padrão: rótulos fixos (ex.: P no mapa de calor) ficam como estão
+        if (ax.get_yscale() == "linear" and ax.get_label() != "<colorbar>"
+                and isinstance(ax.yaxis.get_major_formatter(), ScalarFormatter)):
             ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}".replace(".", ",")))
     rect = (0, 0.3 / h_in, 1, top)
     fig.tight_layout(rect=rect)
@@ -226,7 +228,18 @@ def log_axis(ax, subs=(1, 2, 5)):
     ax.yaxis.set_minor_formatter(NullFormatter())
 
 
+WIDE_CORES = 16     # acima disso o eixo de núcleos vira log2 (1, 2, 4 ... não se amontoam)
+
+
+def wide(cores):
+    return max(cores) > WIDE_CORES
+
+
 def cores_axis(ax, cores):
+    if wide(cores):
+        from matplotlib.ticker import NullLocator
+        ax.set_xscale("log", base=2)
+        ax.xaxis.set_minor_locator(NullLocator())
     ax.set_xticks(cores)
     ax.set_xticklabels([str(c) for c in cores])
     ax.set_xlabel("núcleos (P × T)")
@@ -253,7 +266,8 @@ def fig_strong(run, outdir, fmts, tables):
     # tempo, speedup e eficiência: um painel por N
     for kind in ("tempo", "speedup", "eficiencia"):
         fig, axes = new_fig(len(sizes), width=4.8, sharey=(kind != "tempo"))
-        all_cores = set()
+        all_cores = {r["procs"] * r["threads"] for r in run.rows("strong", "mpi_omp")}
+        logy = wide(all_cores) and kind in ("tempo", "speedup")
         for ax, n in zip(axes, sizes):
             seq = run.one("strong", "seq", w=n, h=n)
             series, _ = split_series(run, "strong", n)
@@ -268,18 +282,33 @@ def fig_strong(run, outdir, fmts, tables):
                     s = [seq["compute_ms"] / r["compute_ms"] for r in rows]
                     y = s if kind == "speedup" else [v / ci for v, ci in zip(s, c)]
                     ax.plot(c, y, **STYLE[name])
-                    label_end(ax, c[-1], y[-1], f"{SHORT[name]} {br(y[-1])}", STYLE[name]["color"])
+                    txt = f1(y[-1]) if kind == "speedup" else br(y[-1])
+                    label_end(ax, c[-1], y[-1], f"{SHORT[name]} {txt}", STYLE[name]["color"])
             ax.margins(x=0.16)
-            cmax = max(all_cores)
+            cs = sorted(all_cores)
+            cmax = cs[-1]
             if kind == "tempo":
                 ax.axhline(seq["compute_ms"] / 1e3, color=INK2, lw=1.2,
                            label="Sequencial (baseline)")
                 ax.set_ylabel("compute (s)")
-                ax.set_ylim(0, seq["compute_ms"] / 1e3 * 1.12)
+                if logy:
+                    # log: o tempo cai 128x; em escala linear os pontos de muitos núcleos somem
+                    ax.set_yscale("log")
+                    log_axis(ax, (1, 2, 5))
+                else:
+                    ax.set_ylim(0, seq["compute_ms"] / 1e3 * 1.12)
             elif kind == "speedup":
-                ax.plot([1, cmax], [1, cmax], color=AXIS, lw=1.2, label="ideal")
+                # ideal nos próprios pontos: em eixo log, 2 pontos não desenham a diagonal certa
+                ax.plot(cs, cs, color=AXIS, lw=1.2, label="ideal")
                 ax.set_ylabel("speedup sobre a sequencial")
-                ax.set_ylim(0, cmax + 0.5)
+                if logy:
+                    from matplotlib.ticker import NullLocator
+                    ax.set_yscale("log", base=2)
+                    ax.yaxis.set_minor_locator(NullLocator())
+                    ax.set_yticks(cs, [str(c) for c in cs])
+                    ax.set_ylim(0.8, cmax * 1.3)
+                else:
+                    ax.set_ylim(0, cmax + 0.5)
             else:
                 ax.axhline(1.0, color=AXIS, lw=1.2, label="ideal")
                 ax.set_ylabel("eficiência")
@@ -318,8 +347,9 @@ def fig_strong(run, outdir, fmts, tables):
                 ax.text(j, i, "—", ha="center", va="center", color=AXIS, fontsize=12)
             else:
                 dark = (v - lo) / ((hi - lo) or 1) > 0.55
-                ax.text(j, i, br(v), ha="center", va="center", fontsize=12,
-                        color=SURFACE if dark else INK)
+                many = len(ts) > 5      # 128 núcleos: 8 colunas; 2 casas não cabem na célula
+                ax.text(j, i, f1(v) if many else br(v), ha="center", va="center",
+                        fontsize=10 if many else 12, color=SURFACE if dark else INK)
     ax.set_xticks(range(len(ts)), [str(t) for t in ts])
     ax.set_yticks(range(len(ps)), [str(p) for p in ps])
     ax.set_xlabel("threads OpenMP por processo (T)")
@@ -330,7 +360,7 @@ def fig_strong(run, outdir, fmts, tables):
     cb.set_label("speedup sobre a sequencial", color=INK2)
     cb.outline.set_visible(False)
     from matplotlib.ticker import FuncFormatter
-    cb.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: br(v)))
+    cb.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}".replace(".", ",")))
     made.append(finish(fig, run, outdir, "strong_heatmap", fmts,
                        f"Speedup por divisão P × T (N = {n}², halo overlap)"))
 
@@ -366,7 +396,8 @@ def fig_halo(run, outdir, fmts, tables):
     rows = [r for r in rows if r["w"] == n]
     splits = sorted({(r["procs"], r["threads"]) for r in rows},
                     key=lambda s: (s[0] * s[1], s[0]))
-    fig, (ax,) = new_fig(1, width=9, height=4.8)
+    many = len(splits) > 12     # 128 núcleos: dezenas de divisões; rótulos na vertical
+    fig, (ax,) = new_fig(1, width=max(9, 0.36 * len(splits)), height=5.4 if many else 4.8)
     width = 0.36
     for k, halo in enumerate(("overlap", "sendrecv")):
         xs, ys, es = [], [], []
@@ -379,7 +410,8 @@ def fig_halo(run, outdir, fmts, tables):
                 es.append(r["comm_ms_sd"])
         ax.bar(xs, ys, width=width, yerr=es, capsize=3, edgecolor=SURFACE, linewidth=1.5,
                error_kw=dict(ecolor=INK2, elinewidth=1), **STYLE[halo])
-    ax.set_xticks(range(len(splits)), [f"{p}×{t}" for p, t in splits])
+    ax.set_xticks(range(len(splits)), [f"{p}×{t}" for p, t in splits],
+                  rotation=90 if many else 0, fontsize=10 if many else None)
     ax.set_xlabel("P × T")
     ax.set_ylabel("comm (ms)")
     ax.grid(axis="x", visible=False)
