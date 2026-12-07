@@ -5,6 +5,7 @@
 #   make test       testa a life_seq (SIM="comando" para outro simulador) + contrato TIMING
 #   make test-asan  suíte da life_seq com AddressSanitizer + UBSan (caminho escalar)
 #   make data       gera as sopas usadas nos experimentos em data/
+#   make cuda       versão CUDA (precisa de nvcc); make test-cuda para testá-la
 #   make clean
 #
 # Para usar o I/O comum em outra versão:
@@ -27,7 +28,7 @@ SIZES ?= 1024 4096 8192 16384
 SEED  ?= 42
 DENS  ?= 0.35
 
-.PHONY: all test test-asan test-timing data clean bench bench-plot cuda
+.PHONY: all test test-asan test-timing data clean bench bench-plot cuda test-cuda
 
 all: $(PROGS) $(LIB)
 
@@ -65,7 +66,7 @@ test-asan: all
 	SIM=$(BIN)/life_seq_asan ./tests/run_tests.sh
 
 # Contrato de medição (include/timing.h) de qualquer simulador:
-#   make test-timing SIM="./bin/life_cuda"     (a CUDA só passa após o PR 4)
+#   make test-timing SIM="./bin/life_cuda"
 SIM ?= ./bin/life_seq
 test-timing: all
 	SIM="$(SIM)" ./tests/test_timing.sh
@@ -91,15 +92,31 @@ bench-plot:
 	.venv/bin/python tools/plot_benchmark.py results/sequencial/benchmark_seq.csv -l "Sequencial"
 
 # Versão CUDA (precisa de nvcc; fora do `make` padrão para não quebrar quem não tem GPU).
-#   make cuda                       RTX 2060 Super (Turing, sm_75)
-#   make cuda CUDA_ARCH=sm_80       A100 (Ampere)
-NVCC      ?= nvcc
-CUDA_ARCH ?= sm_75
+#   make cuda                       SASS para sm_75 (RTX 2060 Super) e sm_80 (A100) + PTX
+#                                   compute_80 (JIT em GPUs mais novas): roda nas duas GPUs
+#   make cuda CUDA_ARCH=native      só a GPU desta máquina (nvcc >= 11.5)
+#   make cuda CUDA_ARCH=sm_80       só uma arquitetura
+#   make cuda CUDA_CCBIN=g++-13     compilador host (se o g++ padrão for novo demais
+#                                   para a versão do nvcc)
+# O make não rastreia mudança de flags: faça `make clean` (ou apague bin/life_cuda) antes.
+NVCC       ?= nvcc
+NVCCFLAGS  ?= -O3 -std=c++14
+CUDA_ARCH  ?=
+CUDA_CCBIN ?=
+CUDA_GENCODE := $(if $(CUDA_ARCH),-arch=$(CUDA_ARCH),\
+	-gencode arch=compute_75,code=sm_75 \
+	-gencode arch=compute_80,code=sm_80 \
+	-gencode arch=compute_80,code=compute_80)
 
 cuda: $(BIN)/life_cuda
 
-$(BIN)/life_cuda: tools/life_cuda.cu $(LIB) include/grid_io.h | $(BIN)
-	$(NVCC) -O3 -std=c++14 -arch=$(CUDA_ARCH) $(CPPFLAGS) $< $(LIB) -o $@
+$(BIN)/life_cuda: tools/life_cuda.cu $(LIB) include/grid_io.h include/timing.h | $(BIN)
+	$(NVCC) $(NVCCFLAGS) $(CUDA_GENCODE) $(if $(CUDA_CCBIN),-ccbin $(CUDA_CCBIN)) \
+		$(CPPFLAGS) $< $(LIB) -o $@
+
+# Testes da CUDA (as duas variantes): corretude, contrato TIMING, extinção e gens=0.
+test-cuda: all cuda
+	./tests/test_cuda.sh
 
 clean:
 	rm -rf $(BIN) lib
