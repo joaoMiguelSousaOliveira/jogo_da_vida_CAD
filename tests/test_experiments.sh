@@ -10,8 +10,9 @@
 #   [3] TIMING que não confere com o pedido (versão trocada, procs errado): erro
 #   [4] binário ausente: erro de uso antes de rodar qualquer coisa
 #   [5] execução que trava: morta no --timeout e relatada como erro
-#   [6] perfis: completa mede a sequencial em todos os N e gerações da GPU, rapida só em
-#       100, e opções explícitas valem por cima do perfil
+#   [6] perfis: slides corta strong 8192² e GPU 1000 gerações (sequencial em todos os N);
+#       completa mede a sequencial em todos os N e gerações da GPU, rapida só em 100; opções
+#       explícitas valem por cima do perfil
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 2
@@ -161,6 +162,21 @@ if dry --suite gpu | grep -q '^\[gpu\] seq 32768x32768 gens=1000 '; then
     ok "completa: inclui a sequencial em 32768² x 1000"
 else
     bad "completa: inclui a sequencial em 32768² x 1000"
+fi
+s_seq=$(dry --profile slides --suite gpu | grep -c '^\[gpu\] seq ')
+s_gpu=$(dry --profile slides --suite gpu | grep -c '^\[gpu\] cuda_basic ')
+if [ "$s_seq" -gt 0 ] && [ "$s_seq" -eq "$s_gpu" ] && \
+   dry --profile slides --suite gpu | grep -q '^\[gpu\] seq 32768x32768 gens=100 ' && \
+   ! dry --profile slides --suite gpu | grep -q 'gens=1000 '; then
+    ok "slides: sequencial em todos os N da GPU (até 32768²), sem 1000 gerações"
+else
+    bad "slides: sequencial em todos os N da GPU, sem 1000 gerações (seq=$s_seq, cuda_basic=$s_gpu)"
+fi
+if ! dry --profile slides --suite strong | grep -q ' 8192x8192 ' && \
+   dry --profile slides --suite strong | grep -q ' 16384x16384 '; then
+    ok "slides: strong em 4096² e 16384², sem 8192²"
+else
+    bad "slides: strong em 4096² e 16384², sem 8192²"
 fi
 if [ "$(dry --profile rapida --suite gpu | grep '^\[gpu\] seq ' | grep -vc 'gens=100 ')" -eq 0 ] && \
    dry --profile rapida --suite gpu | grep -q '^\[gpu\] seq .* gens=100 '; then

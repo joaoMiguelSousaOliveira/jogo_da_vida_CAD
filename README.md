@@ -462,7 +462,8 @@ disponíveis para os experimentos. Esses números são da máquina local e preci
 
 ```bash
 make && make mpi && make cuda && make omp-gpu OMPGPU_CC=gcc-15
-make experiments                                   # perfil completa: strong + weak + gpu
+make experiments EXP_PROFILE=slides                # a rodada dos slides (strong + weak + gpu)
+make experiments                                   # perfil completa: a matriz inteira
 make experiments EXP_PROFILE=rapida                # minutos, para conferir uma mudança
 make experiments EXP_PROFILE=teste                 # segundos, para testar o script
 make experiments EXP_ARGS="--suite strong weak"    # só CPU
@@ -480,12 +481,26 @@ vale por cima dele (ex.: `EXP_PROFILE=rapida EXP_ARGS="--suite gpu"`).
 | --- | --- | --- | ---: | --- |
 | `teste` (= `--quick`) | testar o script e a cadeia até os gráficos (`make test-experiments`) | N = 256/512, 10 gerações, núcleos 1/2/4, 2 medidas | 24 | ~10 s |
 | `rapida` | conferir uma mudança de código ou ensaiar a apresentação; **sem baseline** nas gerações grandes | strong 4096 e 8192; weak 4096 colunas × 1024 linhas por núcleo; GPU até 8192², sequencial só em 100 gerações; 3 medidas | 82 | ~3,5 min (medido) |
-| `completa` (padrão) | **os slides**: rodar no NPAD | — (matriz da tabela abaixo, com a sequencial da GPU em **todos** os tamanhos e gerações, inclusive 32768² × 1000) | 131 | ~55 min (estimado²) |
+| **`slides`** | **a rodada da apresentação** (padrão dos `jobs/*.sbatch` do NPAD) | strong só 4096² e 16384²; GPU com 10 e 100 gerações (sem 1000), **sequencial em todos os tamanhos**, até 32768² | 90 | ~14 min (estimado³) |
+| `completa` (padrão do script) | a matriz inteira, **sem cortes**: para quando o time precisar dos pontos que o `slides` deixa de fora | — (matriz da tabela abaixo, com a sequencial da GPU em **todos** os tamanhos e gerações, inclusive 32768² × 1000) | 131 | ~55 min (estimado²) |
 
 ¹ Ryzen 5 5500 (6 núcleos) e RTX 2060 SUPER, no WSL2.
 ² A matriz anterior, com a sequencial da GPU só em 100 gerações (119 configurações), levou 34 min
 medidos; a sequencial em 10 e 1000 gerações acrescenta ~20 min, quase todos em 32768² × 1000
-(~2,6 min por execução × 6). Não foi rodada inteira aqui: é a rodada do NPAD.
+(~2,6 min por execução × 6). Não foi rodada inteira aqui.
+³ A mesma rodada medida de 34 min, sem o que o `slides` corta.
+
+**Por que o `slides` corta o que corta.** Os cortes tiram pontos que custam caro e não mudam
+nenhuma conclusão da apresentação; o `completa` continua disponível sem eles.
+
+- **Strong sem 8192²:** 4096² com 128 núcleos deixa só 32 linhas por rank e mostra a
+  comunicação dominando; 16384² mostra o caso que escala. 8192² fica no meio dos dois.
+- **GPU sem 1000 gerações:** o `compute_ms` não inclui as transferências, então com 100
+  gerações o speedup já está em regime; 10 gerações mostram o regime em que o custo fixo pesa.
+  As 1000 gerações só multiplicam os tempos por 10, e a sequencial em 32768² × 1000 (baseline e
+  referência do checksum) sozinha leva ~20 min.
+- **Mantidos:** a sequencial em todos os tamanhos da GPU, todas as divisões P×T, os dois modos de
+  halo, o weak inteiro e 5 medidas por configuração.
 
 O perfil entra no nome da pasta. `make plots` sem `PLOT_RUN` usa a rodada mais recente que não
 seja do perfil `teste`.
@@ -538,7 +553,8 @@ aviso, porque o resultado não serve para os slides. Para medir só algumas cont
 [NPAD](#npad-supercomputador-da-ufrn).
 
 Custo: ver a tabela de perfis acima. Na CPU do NPAD (128 núcleos) a suíte `strong` tem mais
-divisões P×T: o perfil `completa` vai a 211 configurações de CPU (`--dry-run` mostra a lista).
+divisões P×T: são 146 configurações de CPU no `slides` e 211 no `completa` (`--dry-run` mostra a
+lista).
 
 ## NPAD (supercomputador da UFRN)
 
@@ -592,9 +608,13 @@ git clone https://github.com/joaoMiguelSousaOliveira/jogo_da_vida_CAD.git && cd 
 sbatch --export=ALL,EXP_PROFILE=teste jobs/npad_cpu.sbatch     # ensaio: minutos
 sbatch --export=ALL,EXP_PROFILE=teste jobs/npad_gpu.sbatch
 squeue -u $USER                                                # acompanhar
-sbatch jobs/npad_cpu.sbatch                                     # perfil completa (slides)
+sbatch jobs/npad_cpu.sbatch                                     # perfil slides (apresentação)
 sbatch jobs/npad_gpu.sbatch
+sbatch --export=ALL,EXP_PROFILE=completa jobs/npad_cpu.sbatch  # matriz inteira, se precisar
 ```
+
+O job de CPU começa registrando no log onde o `mpirun` prende cada rank (`--report-bindings`,
+em P×T = 128×1, 16×8 e 2×64), como evidência de que não há dois ranks no mesmo núcleo.
 
 A saída de cada job fica em `life-cpu-<job>.out` / `life-gpu-<job>.out` e a rodada em
 `results/experimentos/<data>_<nó>_<perfil>/`. Para os gráficos, na máquina local:
@@ -636,8 +656,8 @@ na escalabilidade forte (com speedup também sobre o MPI 1×1), fraca, halo e GP
 
 Definições: speedup = T_seq / T com a mediana de `compute_ms` (sem I/O) e a `life_seq` medida na
 mesma suíte, N e gerações; eficiência = speedup / (P × T). Sem extrapolação: o speedup da GPU só
-existe onde a sequencial foi medida (no perfil `completa`, em todos os N e gerações; no `rapida`,
-só em 100 gerações); nas outras a tabela mostra "—" e os painéis de tempo e MCUPS avisam
+existe onde a sequencial foi medida (nos perfis `slides` e `completa`, em todos os N e gerações;
+no `rapida`, só em 100 gerações); nas outras a tabela mostra "—" e os painéis de tempo e MCUPS avisam
 "sequencial não medida com G gerações". O `gpu_speedup` tem uma coluna por número de gerações
 medido, com o speedup só do cálculo em cima e com h2d + d2h embaixo. Cada figura leva no rodapé a rodada, o commit e a máquina de onde saiu; cada
 versão tem sempre a mesma cor (no máximo três cores por figura, de uma paleta validada para

@@ -2,7 +2,8 @@
 """
 Matriz de experimentos do Jogo da Vida (PR 5): um comando, um CSV pronto para análise.
 
-    python3 tools/run_experiments.py                       # perfil completa (slides, NPAD)
+    python3 tools/run_experiments.py --profile slides      # a rodada dos slides (NPAD)
+    python3 tools/run_experiments.py                       # perfil completa: a matriz inteira
     python3 tools/run_experiments.py --profile rapida      # minutos, para conferir mudanças
     python3 tools/run_experiments.py --profile teste       # segundos (= --quick)
     python3 tools/run_experiments.py --suite strong weak   # só CPU
@@ -14,8 +15,12 @@ Perfis (--profile; qualquer opção explícita vale por cima do perfil)
   teste     N = 256/512, 10 gerações, 2 medidas: testa o script e os gráficos. Segundos.
   rapida    strong 4096 e 8192; weak 4096 colunas x 1024 linhas por núcleo; GPU até 8192
             com 10/100/1000 gerações, mas a sequencial só em 100; 3 medidas. Minutos.
-  completa  a matriz do plano (padrões abaixo), com a sequencial da GPU em TODOS os
-            tamanhos e gerações, inclusive 32768² x 1000. É a dos slides (NPAD).
+  slides    A DOS SLIDES (NPAD): a completa sem o strong 8192² e sem as 1000 gerações da
+            GPU, com a sequencial em todos os tamanhos (até 32768²). ~1/3 do tempo da
+            completa, sem perder nenhuma comparação da apresentação.
+  completa  a matriz inteira do plano (padrões abaixo), com a sequencial da GPU em TODOS
+            os tamanhos e gerações, inclusive 32768² x 1000. Para quando o time precisar
+            dos pontos que o slides corta.
 
 Suítes
   strong  escalabilidade forte na CPU: N fixo (--strong-sizes), gerações fixas, todas as
@@ -94,8 +99,17 @@ PROFILES = {
     # para conferir uma mudança ou ensaiar a apresentação, não para os slides
     "rapida": dict(runs=3, warmup=1, strong_sizes=[4096, 8192], weak_width=4096,
                    weak_rows=1024, gpu_sizes=[1024, 2048, 4096, 8192], gpu_seq_gens=[100]),
-    # a matriz do plano, com a sequencial em TODOS os tamanhos e gerações da GPU
-    # (inclusive 32768² com 1000 gerações): é a que vai para os slides (NPAD)
+    # A RODADA DOS SLIDES (NPAD): a completa sem o que pouco acrescenta e custa caro.
+    # - strong sem 8192²: 4096² (pouco trabalho por rank: a comunicação domina) e 16384²
+    #   (o caso que escala) já contam a história; 8192² fica no meio.
+    # - GPU sem 1000 gerações: compute_ms exclui transferências, então com 100 gerações o
+    #   speedup já está em regime; 1000 só multiplica tempos por 10, e a sequencial (baseline
+    #   e referência do checksum) em 32768² x 1000 sozinha leva ~20 min.
+    # Mantém: todos os tamanhos da GPU com a sequencial, todas as divisões P x T, os dois
+    # halos, o weak inteiro e 5 medidas.
+    "slides": dict(strong_sizes=[4096, 16384], gpu_gens=[10, 100]),
+    # a matriz inteira do plano, com a sequencial em TODOS os tamanhos e gerações da GPU
+    # (inclusive 32768² com 1000 gerações); para quando o time precisar desses pontos
     "completa": {},
 }
 
