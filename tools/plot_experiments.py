@@ -3,7 +3,7 @@
 Gráficos e tabelas dos experimentos (PR 6), a partir da pasta gerada por run_experiments.py.
 
     python3 tools/plot_experiments.py                          # rodada mais recente (sem _teste)
-    python3 tools/plot_experiments.py results/experimentos/20261207-151824_vinicius
+    python3 tools/plot_experiments.py results/experimentos/<data>_<máquina>_<perfil>
     python3 tools/plot_experiments.py DIR --format png svg -o figuras/
     make plots                                                 # idem, rodada mais recente
 
@@ -143,7 +143,7 @@ class Run:
 
     def source(self):
         m = self.meta
-        commit = (m.get("commit") or "?")[:7] + ("+mudanças" if m.get("dirty") else "")
+        commit = (m.get("commit") or "?")[:7] + {True: "+mudanças", None: "?"}.get(m.get("dirty"), "")
         gpu = (m.get("gpu") or "").split(",")[0]
         bits = [self.dir.name, f"commit {commit}", m.get("cpu", "?"),
                 f"{m.get('physical_cores_allowed', '?')} núcleos"]
@@ -630,7 +630,8 @@ def main():
             f"- Máquina: {m.get('cpu', '?')}, {m.get('physical_cores_allowed', '?')} núcleos "
             f"físicos; GPU: {m.get('gpu') or '—'}",
             f"- Commit: `{(m.get('commit') or '?')[:12]}`"
-            + (" (com mudanças não commitadas)" if m.get("dirty") else ""),
+            + {True: " (com mudanças não commitadas)",
+               None: " (sem registro de mudanças não commitadas)"}.get(m.get("dirty"), ""),
             f"- Data: {m.get('date', '?')}; {(m.get('args') or {}).get('runs', '?')} medidas por "
             "configuração (mediana; desvio padrão amostral)",
             "- `compute` exclui I/O; speedup = T_seq / T, eficiência = speedup / (P × T)"]

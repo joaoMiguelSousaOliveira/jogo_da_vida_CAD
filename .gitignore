@@ -8,3 +8,5 @@ docs/
 *.bin
 __pycache__/
 .venv/
+.work/
+life-*.out

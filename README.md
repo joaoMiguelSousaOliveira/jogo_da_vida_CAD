@@ -68,7 +68,8 @@ Observações:
   `make cuda CUDA_CCBIN=g++-13` (`sudo apt install g++-13`).
 - **`python3 -m venv` falha** sem o pacote `python3-venv`; o `python3-matplotlib` do sistema
   dispensa o venv (o Makefile usa o `.venv/` se ele existir e o `python3` do sistema se não).
-- **NPAD:** compiladores e MPI vêm de `module load` (a confirmar); ver os `jobs/*.sbatch`.
+- **NPAD:** compiladores e MPI vêm de `module load`; os módulos testados estão na seção
+  [NPAD](#npad-supercomputador-da-ufrn).
 
 ## Compilação
 
@@ -283,14 +284,8 @@ Leitura (preliminar; refazer no NPAD):
   imitar o layout do MPI não explicou a diferença com clareza. A conferir no NPAD antes de usar
   esses números.
 
-No NPAD (a confirmar: módulos de MPI e o gerenciador de filas):
-
-```bash
-module avail openmpi mpich     # ver o que existe
-module load <mpi>
-make mpi && make test-mpi                  # Open MPI
-make mpi && MPIRUN=mpiexec make test-mpi   # MPICH / Intel MPI
-```
+No NPAD: Open MPI 4.1.8 (`libraries/openmpi/4.1.8-gnu8`); ver a seção
+[NPAD](#npad-supercomputador-da-ufrn).
 
 ## Versão OpenMP em GPU
 
@@ -410,13 +405,8 @@ mudança de flags: apague `bin/life_cuda` antes de recompilar com outra `CUDA_AR
 O nvcc só aceita compiladores host até uma certa versão (o CUDA 12.4 suporta até o
 gcc 13); se o `g++` padrão for mais novo, use `CUDA_CCBIN`.
 
-No NPAD (a confirmar: nome dos módulos e versão do gcc compatível com o CUDA instalado):
-
-```bash
-module avail cuda gcc           # ver o que existe
-module load <cuda> <gcc>
-make cuda && make test-cuda
-```
+No NPAD: CUDA 12.6 com o gcc 8.5 do sistema como compilador host; ver a seção
+[NPAD](#npad-supercomputador-da-ufrn).
 
 **Medição.** A CUDA segue o contrato `TIMING` (ver acima) com `version=cuda_basic` ou
 `version=cuda_tiled`, `procs=1`, `threads=1`, e os extras `variant`, `gpu` (nome, com `_`
@@ -544,20 +534,78 @@ dividem as unidades de execução e distorcem a escalabilidade); passar mais do 
 aviso, porque o resultado não serve para os slides. Para medir só algumas contagens:
 `--cores 1 2 4 8`.
 
-**No NPAD** (SLURM), na raiz do repositório:
+**No NPAD**: `sbatch jobs/npad_cpu.sbatch` e `sbatch jobs/npad_gpu.sbatch`; ver a seção
+[NPAD](#npad-supercomputador-da-ufrn).
+
+Custo: ver a tabela de perfis acima. Na CPU do NPAD (128 núcleos) a suíte `strong` tem mais
+divisões P×T: o perfil `completa` vai a 211 configurações de CPU (`--dry-run` mostra a lista).
+
+## NPAD (supercomputador da UFRN)
+
+**Dados de acesso não ficam no repositório** (ele é público): usuário, servidor, porta e conta
+SLURM vêm do e-mail de criação da conta de cada um. Sugestão: uma entrada `Host npad` no
+`~/.ssh/config` da sua máquina (com `HostName`, `Port` e `User`) e, no `~/.bashrc` do NPAD,
+`export SBATCH_ACCOUNT=<conta>` (o SLURM usa essa variável como `--account` dos jobs). A QOS da
+conta pode ser preemptível (um job pode ser interrompido por outro de prioridade maior); o
+`raw.csv` é gravado a cada execução, então o que já rodou fica.
+
+| Partição | Nó | Uso aqui |
+| --- | --- | --- |
+| `amd-512` | 2 × AMD de 64 núcleos (128 físicos, 256 com SMT), 512 GB | `jobs/npad_cpu.sbatch` (strong, weak), nó exclusivo |
+| `gpu-4-a100` | 4 × A100 (sm_80), 2 × 64 núcleos | `jobs/npad_gpu.sbatch` (padrão), 1 GPU; jobs podem ser cancelados após 6 h |
+| `gpu-8-v100` | 8 × V100 (sm_70), 2 × 16 núcleos | alternativa: `sbatch --partition=gpu-8-v100 jobs/npad_gpu.sbatch` |
+
+Módulos e comandos de compilação testados no nó de login (07/12/2026):
+
+| Versão | Módulos | Compilação |
+| --- | --- | --- |
+| base, sequencial | `compilers/gnu/14.2.0` | `make` (`make test` passa) |
+| MPI + OpenMP | `+ libraries/openmpi/4.1.8-gnu8` | `make mpi` |
+| CUDA | `compilers/gnu/14.2.0 compilers/nvidia/cuda/12.6` | `make cuda CUDA_ARCH=sm_80 CUDA_CCBIN=/usr/bin/g++` |
+| OpenMP em GPU | `compilers/nvidia/nvhpc/24.11` | `make omp-gpu OMPGPU_CC=nvc OMPGPU_FLAGS="-O3 -mp=gpu -gpu=cc80,cuda12.6"` |
+| scripts | `softwares/python/3.13.7-gnu8` | o `python3` do sistema é o 3.6, velho demais |
+
+Armadilhas encontradas:
+
+- **`module` só em shell de login:** os jobs começam com `#!/bin/bash -l`; por `ssh` não
+  interativo, use `ssh ... 'bash -l -c "..."'`.
+- **Open MPI 5.0.10** (`libraries/openmpi/5.0.10-gnu14-ucxmt`) não linka no nó de login
+  (`xpmem_make` indefinido); o 4.1.8 é da mesma série usada no desenvolvimento.
+- **`nvcc` 12.6 recusa gcc > 13**: o gcc 8.5 do sistema (`/usr/bin/g++`) serve de host.
+- **O gcc 14.2 do NPAD não tem offload para GPU**; o OpenMP-GPU usa o `nvc`. Sem GPU (nó de
+  login), o `nvc` não acha o driver e exige a versão do CUDA explícita (`-gpu=...,cuda12.6`).
+- **`CUDA_ARCH`:** o binário padrão cobre sm_75 e sm_80 (+ PTX); a V100 é sm_70. O job de GPU
+  compila no próprio nó para a compute capability da GPU alocada (`nvidia-smi`).
+- **Sem `git` nos nós de computação:** cada job copia o código (sem `results/`, `data/` e
+  `.git`) para `.work/<job>/` e compila lá; assim jobs simultâneos não apagam o `bin/` um do
+  outro. O commit vai para o `meta.json` lido de `.git`; se havia mudanças não commitadas fica
+  "desconhecido" (os gráficos mostram `commit abc1234?`).
+- **matplotlib** não está instalado: os gráficos são feitos na máquina local, depois de copiar a
+  rodada.
+
+Rodar:
 
 ```bash
-sbatch jobs/npad_cpu.sbatch                                  # strong + weak, nó exclusivo
-sbatch jobs/npad_gpu.sbatch                                  # gpu
-sbatch --export=ALL,EXP_ARGS="--strong-sizes 8192 16384" jobs/npad_cpu.sbatch
+ssh npad                                                       # ver ~/.ssh/config acima
+echo 'export SBATCH_ACCOUNT=<conta>' >> ~/.bashrc && source ~/.bashrc   # uma vez
+git clone https://github.com/joaoMiguelSousaOliveira/jogo_da_vida_CAD.git && cd jogo_da_vida_CAD
+sbatch --export=ALL,EXP_PROFILE=teste jobs/npad_cpu.sbatch     # ensaio: minutos
+sbatch --export=ALL,EXP_PROFILE=teste jobs/npad_gpu.sbatch
+squeue -u $USER                                                # acompanhar
+sbatch jobs/npad_cpu.sbatch                                     # perfil completa (slides)
+sbatch jobs/npad_gpu.sbatch
 ```
 
-Antes do primeiro uso, preencha nos dois scripts o que está marcado **A CONFIRMAR**: partição
-(o `sbatch` recusa o valor de exemplo de propósito), limite de tempo, `--gres` e os
-`module load`.
+A saída de cada job fica em `life-cpu-<job>.out` / `life-gpu-<job>.out` e a rodada em
+`results/experimentos/<data>_<nó>_<perfil>/`. Para os gráficos, na máquina local:
 
-Custo: ver a tabela de perfis acima. No NPAD, o limite de 4 h dos `jobs/*.sbatch` cobre o perfil
-`completa` com folga nesta estimativa; ajuste se o nó for mais lento.
+```bash
+scp -r npad:jogo_da_vida_CAD/results/experimentos/<rodada> results/experimentos/
+make plots PLOT_RUN=results/experimentos/<rodada>
+```
+
+As rodadas de CPU e de GPU saem em pastas separadas (jobs diferentes); `make plots` em cada uma
+gera as figuras da sua suíte.
 
 ## Gráficos e tabelas
 
