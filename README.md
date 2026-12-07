@@ -36,6 +36,7 @@ make test                    # testa a life_seq e o contrato TIMING (SIM=... par
 make test-asan               # idem com AddressSanitizer + UBSan
 make cuda && make test-cuda  # versão CUDA e sua suíte (precisa de nvcc e GPU)
 make mpi && make test-mpi    # versão MPI + OpenMP e sua suíte (precisa de mpicc/mpirun)
+make omp-gpu && make test-omp-gpu   # OpenMP em GPU (precisa de compilador com offload)
 make data                    # gera data/soup_{1024,4096,8192,16384}.bin (d=0.35, semente 42)
 make data SIZES=32768        # 32768² (1 GiB) se houver disco/memória
 ```
@@ -245,6 +246,90 @@ module load <mpi>
 make mpi && make test-mpi                  # Open MPI
 make mpi && MPIRUN=mpiexec make test-mpi   # MPICH / Intel MPI
 ```
+
+## Versão OpenMP em GPU
+
+`tools/life_omp_gpu.c` (compila para `bin/life_omp_gpu` com `make omp-gpu`, fora do `make` padrão).
+Offload com diretivas `target` do OpenMP; o compilador fica em `OMPGPU_CC`/`OMPGPU_FLAGS`.
+
+Escolha **um** compilador. O pacote de offload precisa ser da **mesma versão** do gcc que compila:
+`gcc-15-offload-nvptx` só serve ao `gcc-15`. Se o `gcc` do sistema for de outra versão, passe
+`OMPGPU_CC=gcc-15` (ou instale o pacote `gcc-NN-offload-nvptx` da versão do seu `gcc`).
+
+```bash
+# (a) gcc com offload para NVIDIA — configuração testada: gcc 15.2 + gcc-15-offload-nvptx (Ubuntu)
+sudo apt install gcc-15-offload-nvptx
+make test-omp-gpu OMPGPU_CC=gcc-15                 # compila e testa
+
+# (b) NVIDIA HPC SDK — alternativa, não testada aqui
+make test-omp-gpu OMPGPU_CC=nvc OMPGPU_FLAGS="-O3 -mp=gpu -gpu=cc75,cc80"
+
+OMP_TARGET_OFFLOAD=MANDATORY ./bin/life_omp_gpu <entrada.bin> <saida.bin> <geracoes>
+```
+
+**Ao trocar de compilador ou de flags, apague o binário antes** (`rm -f bin/life_omp_gpu`): o `make`
+não rastreia `OMPGPU_CC`/`OMPGPU_FLAGS` e reaproveitaria o executável anterior, e os testes
+passariam sem nunca usar o compilador novo. Passe as variáveis no mesmo `make test-omp-gpu` que
+compila e testa, como acima.
+
+Com o gcc do Ubuntu as flags padrão incluem `-fno-stack-protector -fcf-protection=none`: o Ubuntu
+liga essas proteções por padrão, e o código gerado para a GPU não as suporta
+(`__stack_chk_guard` não existe no dispositivo). Elas precisam valer no binário todo, porque o
+código da GPU sai da mesma compilação do host (LTO).
+
+**Design**
+
+- **Dados residentes na GPU:** os dois buffers são alocados com `omp_target_alloc` e ficam no
+  dispositivo durante todas as gerações (troca de ponteiros no host, `is_device_ptr` nas regiões).
+  A grade só atravessa o barramento na ida (`h2d_ms`) e na volta (`d2h_ms`), com `omp_target_memcpy`.
+- **Kernel:** `target teams distribute parallel for` sobre as linhas e `simd` sobre as colunas.
+  No gcc/nvptx, `parallel` vira warps e `simd` vira as 32 lanes de cada warp, então cada warp
+  percorre uma linha com acessos coalescidos. A população, quando pedida, é somada na mesma passada
+  com `reduction(+:pop)`. `LIFE_REDUCE_EVERY` e a parada na extinção funcionam como na CUDA.
+- **Sem fallback silencioso:** o programa confere que existe dispositivo
+  (`omp_get_num_devices`) e que a região `target` roda nele (`omp_is_initial_device()` falso lá
+  dentro); senão aborta (exit 1) em vez de medir a CPU como se fosse a GPU. Rode com
+  `OMP_TARGET_OFFLOAD=MANDATORY` para o runtime também recusar. A suíte testa a recusa com
+  `OMP_TARGET_OFFLOAD=DISABLED`.
+- **Medição:** relógio do host; as regiões `target` não usam `nowait`, então terminam com a GPU
+  sincronizada. As duas versões do kernel (com e sem contagem) rodam uma vez antes do cronômetro,
+  porque a 1ª região paga a carga do módulo. `TIMING` com `version=omp_gpu` e os extras `device`,
+  `devices`, `offload=gpu`, `reduce_every`, `readbacks` e `pop`.
+
+**Mapeamento do laço** (RTX 2060 SUPER, gcc 15.2, 4096², 100 ger., `compute_ms`):
+
+| Diretivas | ms |
+|---|---:|
+| `teams distribute parallel for collapse(2)` sobre (i, j) | 900 |
+| idem + `simd` | 875 |
+| linhas: `teams distribute parallel for`; colunas: `simd` | 155 |
+| idem + `thread_limit(256)` (**adotado**) | 141 |
+| idem + `num_teams(136)` ou `num_teams(1024)` | 150 / 350 |
+
+Com `collapse(2)`, cada iteração recupera `i` e `j` com divisão de 64 bits, e sem `simd` cada warp
+usa só uma lane. Aumentar `num_teams` piorou: o gcc continua lançando 1 *team* por SM (34) e emula
+os extras com laços.
+
+**OpenMP-GPU × CUDA × sequencial** (mesma máquina, 100 gerações, mediana de 3 após 1 aquecimento;
+checksum igual ao da sequencial em todas):
+
+| N | seq (ms) | CUDA basic (ms) | OpenMP-GPU (ms) | OpenMP-GPU / CUDA | h2d + d2h OpenMP-GPU (ms) |
+|---|---:|---:|---:|---:|---:|
+| 1024 | 13,6 | 2,4 | 100,5 | 42× | 0,3 |
+| 4096 | 257 | 41 | 142 | 3,5× | 4,4 |
+| 8192 | 1292 | 137 | 289 | 2,1× | 17,5 |
+| 16384 | 4148 | 547 | 781 | 1,4× | 75,5 |
+
+- **Custo fixo por geração de ~1 ms** no OpenMP-GPU do gcc (a CUDA lança um kernel em ~0,02 ms):
+  em 1024² ele é quase todo o tempo, e o OpenMP-GPU perde até da sequencial; a diferença para a
+  CUDA cai conforme a grade cresce e o custo fixo se dilui. Uma região `target` vazia custa
+  ~0,17 ms nessa máquina; o resto é provavelmente a inicialização das equipes no runtime nvptx do
+  gcc (hipótese, sem profiler: o `nsys` deste ambiente não gera relatório e os contadores da GPU
+  estão bloqueados no WSL).
+- **Transferências:** `h2d`/`d2h` iguais às da CUDA (mesmo barramento, mesma quantidade de bytes).
+- Esse custo fixo é do runtime do compilador, não do OpenMP em si: outro compilador (por exemplo o
+  `nvc` do NVIDIA HPC SDK) pode ter um custo bem diferente. Não foi medido aqui; vale medir no
+  NPAD com o compilador disponível lá antes de tirar conclusões sobre OpenMP × CUDA.
 
 ## Versão CUDA
 
@@ -472,6 +557,7 @@ tests/run_tests.sh                                # sem SIM: testa o oráculo bi
 make test-asan                                    # life_seq sob AddressSanitizer + UBSan
 make test-cuda                                    # CUDA: corretude, TIMING, extinção, gens=0 (basic e tiled)
 make test-mpi                                     # MPI: matriz P x T x halo, TIMING, erros (Open MPI)
+make test-omp-gpu                                 # OpenMP-GPU: corretude, TIMING, "rodou na GPU"
 SIM="mpirun -np 1 ./bin/life_mpi_omp" tests/run_tests.sh   # P > 1: use make test-mpi (h >= P)
 ```
 
