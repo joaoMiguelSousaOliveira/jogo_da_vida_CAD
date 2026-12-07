@@ -44,7 +44,14 @@
  *   comm_ms     (extra) tempo de comunicação dentro do laço, MÁXIMO entre os
  *               ranks: troca de halo + Allreduce. No modo overlap só conta o
  *               que NÃO foi escondido atrás do cálculo (postar + esperar).
+ *   threads     tamanho REAL da equipe OpenMP (omp_get_num_threads), o menor
+ *               entre os ranks; se variar, o maior vai no extra threads_max
+ *   total_ms    relógio do host, de antes do MPI_Init_thread até depois do
+ *               MPI_Finalize (a linha TIMING é impressa depois do Finalize)
  *   extras      halo, reduce_every, reductions, pop
+ *
+ * Argumentos e variáveis de ambiente valem os do RANK 0, transmitidos aos
+ * outros por MPI_Bcast: os ranks nunca divergem sobre gerações, K ou halo.
  */
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
@@ -92,6 +99,24 @@ static void step_rows(const uint8_t *cur, uint8_t *nxt, int32_t w,
                  cur + (size_t)(i + 1) * W, nxt + (size_t)i * W, w);
 }
 
+/* Primeira e última linha locais (as que leem o halo) numa só região
+ * paralela (antes eram duas, uma por linha). A região usa a equipe inteira
+ * de propósito: limitar com num_threads(2) mudava o tamanho da equipe a cada
+ * geração e, com OMP_PROC_BIND, deixava o laço até 20% mais lento (medido em
+ * 4096², 1x6 e 2x3). */
+static void step_edges(const uint8_t *cur, uint8_t *nxt, int32_t w, int32_t rows)
+{
+    const size_t W = (size_t)w;
+    const int32_t edge[2] = {1, rows};
+    const int n = (rows > 1) ? 2 : 1;
+#pragma omp parallel for schedule(static)
+    for (int k = 0; k < n; k++) {
+        const int32_t i = edge[k];
+        life_row(cur + (size_t)(i - 1) * W, cur + (size_t)i * W,
+                 cur + (size_t)(i + 1) * W, nxt + (size_t)i * W, w);
+    }
+}
+
 /* Células vivas nas linhas locais 1..rows. */
 static uint64_t local_population(const uint8_t *buf, int32_t w, int32_t rows)
 {
@@ -116,41 +141,75 @@ static uint64_t local_population(const uint8_t *buf, int32_t w, int32_t rows)
         return (code);                                                         \
     } while (0)
 
+/* Rank 0 valida argumentos e ambiente; todos recebem o resultado por Bcast.
+ * Assim os ranks nunca divergem sobre gerações, K ou modo de halo (o que os
+ * faria entrar em coletivas diferentes e travar), mesmo que o lançador passe
+ * ambientes diferentes a cada rank. Retorna 0 ou o código de saída. */
+enum { CFG_STATUS, CFG_GENS, CFG_REDUCE, CFG_OVERLAP, CFG_N };
+static int parse_config(int rank, int argc, char **argv, long cfg[CFG_N])
+{
+    if (rank == 0) {
+        long gens = 0, reduce_every = 0, overlap = 1, status = 0;
+        const char *re = getenv("LIFE_REDUCE_EVERY");
+        const char *halo = getenv("LIFE_HALO");
+        if (!halo || !*halo) halo = "overlap";
+        if (argc != 4) {
+            fprintf(stderr, "uso: mpirun -np P %s entrada.bin saida.bin geracoes\n", argv[0]);
+            status = 2;
+        } else if (parse_nonneg(argv[3], &gens)) {
+            fprintf(stderr, "geracoes deve ser um inteiro >= 0: '%s'\n", argv[3]);
+            status = 2;
+        } else if (re && parse_nonneg(re, &reduce_every)) {
+            /* definida, mesmo vazia => precisa ser válida */
+            fprintf(stderr, "LIFE_REDUCE_EVERY deve ser um inteiro >= 0: '%s'\n", re);
+            status = 2;
+        } else if (strcmp(halo, "overlap") == 0) {
+            overlap = 1;
+        } else if (strcmp(halo, "sendrecv") == 0) {
+            overlap = 0;
+        } else {
+            fprintf(stderr, "LIFE_HALO desconhecido: %s (use overlap ou sendrecv)\n", halo);
+            status = 2;
+        }
+        cfg[CFG_STATUS] = status;
+        cfg[CFG_GENS] = gens;
+        cfg[CFG_REDUCE] = reduce_every;
+        cfg[CFG_OVERLAP] = overlap;
+    }
+    MPI_Bcast(cfg, CFG_N, MPI_LONG, 0, MPI_COMM_WORLD);
+    return (int)cfg[CFG_STATUS];
+}
+
 int main(int argc, char **argv)
 {
+    /* total_ms usa o relógio do host para incluir MPI_Init_thread e
+     * MPI_Finalize (o MPI_Wtime só vale entre os dois). */
+    const double t_start = timing_now_ms();
+
     int provided = 0;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
-    const double t_start = now_ms();
 
     int rank, P;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &P);
 
-    if (provided < MPI_THREAD_FUNNELED)
-        FAIL_ALL(1, "a biblioteca MPI nao oferece MPI_THREAD_FUNNELED\n");
+    /* Suporte a threads decidido em conjunto: se faltar em qualquer rank,
+     * todos saem juntos. */
+    int funneled = (provided >= MPI_THREAD_FUNNELED), all_funneled = 0;
+    MPI_Allreduce(&funneled, &all_funneled, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if (!all_funneled)
+        FAIL_ALL(1, "a biblioteca MPI nao oferece MPI_THREAD_FUNNELED em todos os ranks\n");
 
-    /* --- argumentos (todos os ranks recebem o mesmo argv e o mesmo ambiente) --- */
-    if (argc != 4)
-        FAIL_ALL(2, "uso: mpirun -np P %s entrada.bin saida.bin geracoes\n", argv[0]);
-
-    long gens;
-    if (parse_nonneg(argv[3], &gens))
-        FAIL_ALL(2, "geracoes deve ser um inteiro >= 0: '%s'\n", argv[3]);
-
-    long reduce_every = 0;
-    const char *re = getenv("LIFE_REDUCE_EVERY");
-    if (re && parse_nonneg(re, &reduce_every))
-        FAIL_ALL(2, "LIFE_REDUCE_EVERY deve ser um inteiro >= 0: '%s'\n", re);
-
-    const char *halo = getenv("LIFE_HALO");
-    if (!halo || !*halo) halo = "overlap";
-    int overlap;
-    if (strcmp(halo, "overlap") == 0)       overlap = 1;
-    else if (strcmp(halo, "sendrecv") == 0) overlap = 0;
-    else
-        FAIL_ALL(2, "LIFE_HALO desconhecido: %s (use overlap ou sendrecv)\n", halo);
-
-    const int threads = omp_get_max_threads();
+    long cfg[CFG_N] = {0};
+    int st = parse_config(rank, argc, argv, cfg);
+    if (st) {
+        MPI_Finalize();
+        return st;
+    }
+    const long gens = cfg[CFG_GENS];
+    const long reduce_every = cfg[CFG_REDUCE];
+    const int overlap = (int)cfg[CFG_OVERLAP];
+    const char *halo = overlap ? "overlap" : "sendrecv";
 
     /* --- leitura no rank 0 e distribuição das faixas --- */
     MPI_Barrier(MPI_COMM_WORLD);
@@ -200,12 +259,25 @@ int main(int argc, char **argv)
         fprintf(stderr, "rank %d: memoria insuficiente (%zu bytes)\n", rank, 2 * local_bytes);
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
-    /* First touch com o mesmo escalonamento do cálculo (linhas 1..rows). */
-#pragma omp parallel for schedule(static)
-    for (int32_t i = 1; i <= rows; i++) {
-        memset(cur + (size_t)i * W, 0, W);
-        memset(nxt + (size_t)i * W, 0, W);
+    /* First touch com o mesmo escalonamento do cálculo (linhas 1..rows). A
+     * mesma região mede quantas threads a equipe tem DE FATO (pode ser menor
+     * que OMP_NUM_THREADS, ex.: com OMP_THREAD_LIMIT). */
+    int team = 1;
+#pragma omp parallel
+    {
+#pragma omp single
+        team = omp_get_num_threads();
+#pragma omp for schedule(static)
+        for (int32_t i = 1; i <= rows; i++) {
+            memset(cur + (size_t)i * W, 0, W);
+            memset(nxt + (size_t)i * W, 0, W);
+        }
     }
+    /* O TIMING tem um só `threads`: o menor entre os ranks; se variar, o
+     * maior vai no extra threads_max. */
+    int team_min = 0, team_max = 0;
+    MPI_Allreduce(&team, &team_min, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&team, &team_max, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     memset(cur, 0, W); memset(cur + (size_t)(rows + 1) * W, 0, W);
     memset(nxt, 0, W); memset(nxt + (size_t)(rows + 1) * W, 0, W);
 
@@ -248,8 +320,7 @@ int main(int argc, char **argv)
             comm += now_ms() - tc;
 
             /* Bordas da faixa, que dependem do halo. */
-            step_rows(cur, nxt, w, 1, 1);
-            if (rows > 1) step_rows(cur, nxt, w, rows, rows);
+            step_edges(cur, nxt, w, rows);
         } else {
             double tc = now_ms();
             MPI_Sendrecv(top, 1, row_t, up, TAG_TO_UP,
@@ -297,6 +368,9 @@ int main(int argc, char **argv)
     MPI_Gatherv(cur + W, rows, row_t, full, counts, displs, row_t, 0, MPI_COMM_WORLD);
 
     int status = 0;
+    char extra[256] = "";
+    struct timing_report rep;
+    memset(&rep, 0, sizeof rep);
     if (rank == 0) {
         const size_t n = grid_cells(w, h);
         const uint64_t host_pop = grid_population(full, n);
@@ -316,18 +390,21 @@ int main(int argc, char **argv)
             printf("checksum %016" PRIx64 "\n", grid_checksum(full, n));
             fflush(stdout);
 
-            char extra[256];
-            snprintf(extra, sizeof extra,
-                     "comm_ms=%.6f halo=%s reduce_every=%ld reductions=%ld pop=%" PRIu64,
-                     comm_ms, halo, reduce_every, reductions, host_pop);
-            struct timing_report rep = {
-                .version = "mpi_omp", .w = w, .h = h, .gens = gens, .gens_run = gens_run,
-                .procs = P, .threads = threads,
-                .read_ms = read_ms, .h2d_ms = 0.0, .compute_ms = compute_ms,
-                .d2h_ms = 0.0, .write_ms = write_ms,
-                .total_ms = now_ms() - t_start,
-            };
-            timing_print(stderr, &rep, extra);
+            int len = snprintf(extra, sizeof extra,
+                               "comm_ms=%.6f halo=%s reduce_every=%ld reductions=%ld pop=%" PRIu64,
+                               comm_ms, halo, reduce_every, reductions, host_pop);
+            if (team_max != team_min && len > 0 && (size_t)len < sizeof extra)
+                snprintf(extra + len, sizeof extra - (size_t)len, " threads_max=%d", team_max);
+            rep.version = "mpi_omp";
+            rep.w = w;
+            rep.h = h;
+            rep.gens = gens;
+            rep.gens_run = gens_run;
+            rep.procs = P;
+            rep.threads = team_min;
+            rep.read_ms = read_ms;
+            rep.compute_ms = compute_ms;
+            rep.write_ms = write_ms;
         }
         free(full);
     }
@@ -339,5 +416,11 @@ int main(int argc, char **argv)
     free(cur);
     free(nxt);
     MPI_Finalize();
+
+    /* total_ms vai até depois do MPI_Finalize (relógio do host). */
+    if (rank == 0 && !status) {
+        rep.total_ms = timing_now_ms() - t_start;
+        timing_print(stderr, &rep, extra);
+    }
     return status;
 }

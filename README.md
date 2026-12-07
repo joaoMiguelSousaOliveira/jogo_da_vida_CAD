@@ -159,13 +159,18 @@ máximo há `tempo_mediana_s`, `tempo_total_medio_s` (com I/O) e `mcups_medio`.
 ## Versão MPI + OpenMP
 
 `tools/life_mpi_omp.c` (compila para `bin/life_mpi_omp` com `make mpi`, fora do `make` padrão).
+O lançador (`mpirun`/`mpiexec`) precisa ser da mesma implementação de MPI do `mpicc` usado no
+build. A suíte usa por padrão `mpirun --oversubscribe --bind-to none` (flags do Open MPI); com
+outra implementação, passe `MPIRUN`. Ela também precisa do `timeout` do coreutils (com `-k`), que
+transforma um deadlock na troca de halo em falha em vez de travar a suíte.
 Usa o **mesmo kernel da sequencial** (`life_row` de `include/life_kernel.h`) e as mesmas flags
 (`-O3`, `OPT`), mais `-fopenmp`.
 
 ```bash
 make mpi                                         # mpicc do PATH
 make mpi MPICC=$HOME/.local/openmpi/bin/mpicc    # outro wrapper
-make test-mpi                                    # suíte da versão MPI (~1,5 min)
+make test-mpi                                    # suíte da versão MPI (~1,5 min), Open MPI
+MPIRUN=mpiexec make test-mpi                     # MPICH e outros (sem --oversubscribe)
 
 OMP_NUM_THREADS=3 mpirun -np 2 ./bin/life_mpi_omp <entrada.bin> <saida.bin> <geracoes>
 LIFE_HALO=sendrecv mpirun -np 4 ./bin/life_mpi_omp data/soup_4096.bin out.bin 100
@@ -190,7 +195,11 @@ LIFE_HALO=sendrecv mpirun -np 4 ./bin/life_mpi_omp data/soup_4096.bin out.bin 10
   `LIFE_REDUCE_EVERY=K`, a cada K gerações, parando se ela zerar (como na CUDA).
 
 **Medição.** Contrato `TIMING` com `version=mpi_omp`, `procs=P` e `threads=T`, impresso só pelo
-rank 0. `MPI_Barrier` antes de iniciar o cronômetro; `compute_ms` é o **máximo** entre os ranks.
+rank 0. `threads` é o tamanho **real** da equipe OpenMP (pode ser menor que `OMP_NUM_THREADS`, por
+exemplo com `OMP_THREAD_LIMIT`), o menor entre os ranks; se variar entre eles, o maior vai no extra
+`threads_max`. `total_ms` usa o relógio do host e vai de antes do `MPI_Init_thread` até depois do
+`MPI_Finalize`. Argumentos e variáveis de ambiente valem os do rank 0, transmitidos aos outros por
+`MPI_Bcast`, para que os ranks nunca divirjam sobre gerações, K ou modo de halo. `MPI_Barrier` antes de iniciar o cronômetro; `compute_ms` é o **máximo** entre os ranks.
 Extras: `comm_ms` (tempo de troca de halo + `Allreduce`, máximo entre os ranks), `halo`,
 `reduce_every`, `reductions` e `pop`. No modo `overlap`, `comm_ms` conta só a parte não escondida
 atrás do cálculo (postar + esperar). Em qualquer modo ele inclui a **espera pelo vizinho mais
@@ -233,7 +242,8 @@ No NPAD (a confirmar: módulos de MPI e o gerenciador de filas):
 ```bash
 module avail openmpi mpich     # ver o que existe
 module load <mpi>
-make mpi && make test-mpi
+make mpi && make test-mpi                  # Open MPI
+make mpi && MPIRUN=mpiexec make test-mpi   # MPICH / Intel MPI
 ```
 
 ## Versão CUDA
