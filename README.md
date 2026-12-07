@@ -268,7 +268,8 @@ mediana de 5 após 1 aquecimento; `--map-by slot:PE=T --bind-to core`,
 | 3×2 | 1,74 / 1,70 | 2,65 / 2,81 |
 | 6×1 | 1,69 / 1,75 | 2,78 / 2,81 |
 
-Leitura (preliminar; refazer no NPAD):
+Leitura (máquina local; os resultados do NPAD, com 128 núcleos, estão na seção 11 do
+`ACHADOS_HPC.md`):
 
 - **Satura cedo:** com 6 núcleos o speedup fica em ~1,75× (4096²) e ~2,9× (1024²). A sequencial
   vetorizada já processa ~5,9 bilhões de células/s em 4096² (~18 GB/s de tráfego, com as duas
@@ -464,7 +465,8 @@ o tile tentaria explorar. No WSL os contadores de desempenho da GPU não ficam a
 no L1 (`l1tex__t_sector_hit_rate.pct`) e as paradas em barreira das duas variantes. Além disso, a `tiled` ainda
 paga a barreira (`__syncthreads`), carrega 33% de células extras (o halo) e faz uma 2ª passada
 de carga com só 84 das 256 threads ativas. As duas variantes continuam
-disponíveis para os experimentos. Esses números são da máquina local e precisam ser refeitos no NPAD.
+disponíveis para os experimentos. Esses números são da máquina local; na A100 a `tiled` também
+perde (1,4×), ver a seção 11.6 do `ACHADOS_HPC.md`.
 
 ## Experimentos
 

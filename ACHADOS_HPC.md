@@ -8,7 +8,8 @@ hipóteses ainda abertas. Serve para a equipe montar a apresentação e responde
 > **Sobre os números.** Salvo indicação, as medições são de uma máquina local: AMD Ryzen 5 5500
 > (6 núcleos / 12 threads, L3 de 16 MB, 1 nó NUMA), GPU NVIDIA RTX 2060 SUPER (Turing, cc 7.5),
 > Windows + WSL2, gcc 15.2, CUDA 12.4, Open MPI 4.1.6. Servem para orientar decisões e ilustrar
-> tendências. **Os números dos slides precisam ser refeitos no NPAD**, com o mesmo procedimento.
+> tendências. **Os números dos slides vêm do NPAD**, com o mesmo procedimento: ver a
+> [seção 11](#11-resultados-no-npad-07122026).
 > Rodadas diferentes têm ruído (no WSL, até ±15% em execuções longas); compare números da mesma
 > tabela, não de tabelas diferentes.
 
@@ -24,6 +25,7 @@ hipóteses ainda abertas. Serve para a equipe montar a apresentação e responde
 8. [Problemas de ambiente e de processo](#8-problemas-de-ambiente-e-de-processo)
 9. [Hipóteses abertas e o que conferir no NPAD](#9-hipóteses-abertas-e-o-que-conferir-no-npad)
 10. [Sugestões de mensagens para os slides](#10-sugestões-de-mensagens-para-os-slides)
+11. [Resultados no NPAD (07/12/2026)](#11-resultados-no-npad-07122026)
 
 ---
 
@@ -247,10 +249,14 @@ paralelismo, não diferença de código.
   acessos consecutivos (coalescidos).
 - `collapse(2)` recupera `i` e `j` com **divisão de 64 bits por célula**, cara na GPU.
 - Aumentar `num_teams` piorou: o gcc lança 1 *team* por SM (34) e emula os extras com laços.
+- **Isso vale para o gcc.** Com o `nvc` (NVIDIA HPC SDK, o compilador disponível no NPAD) é o
+  contrário: a forma adotada acima é a pior, e `teams loop collapse(2)` é 17 a 75× mais rápida. O
+  código tem uma forma para cada compilador (`#ifdef __NVCOMPILER`); ver a seção 11.6.
 
 ### Custo fixo por geração
 
-O OpenMP-GPU do gcc paga **~1 ms por geração** independente do tamanho da grade (a CUDA lança um
+O OpenMP-GPU do gcc paga **~1 ms por geração** independente do tamanho da grade (com o `nvc`,
+no NPAD, esse custo não existe: ~0,02 ms por geração, seção 11.6) (a CUDA lança um
 kernel em ~0,02 ms). Uma região `target` vazia custa ~0,17 ms; o resto é provavelmente a
 inicialização das equipes no runtime do gcc (hipótese). Esse custo é **do compilador**, não do
 OpenMP: outro compilador (como o `nvc`) pode se comportar bem diferente. Além disso, cada execução
@@ -353,14 +359,22 @@ Vazão aproximada em 4096² (bilhões de células/s): sequencial ~6,5 · MPI+Ope
 
 ## 9. Hipóteses abertas e o que conferir no NPAD
 
-| Item | Situação | Como confirmar |
+Atualizado com as rodadas do NPAD de 07/12 (seção 11).
+
+| Item | Situação depois do NPAD | Como confirmar ou avançar |
 |---|---|---|
-| `tiled` perde para `basic` na CUDA por causa do L1 | Hipótese | Nsight Compute: `l1tex__t_sector_hit_rate.pct` e paradas em barreira, nas duas variantes |
-| CPU satura por banda de memória | Hipótese | Medir banda (ex.: STREAM) no nó e comparar com o tráfego estimado; contadores de memória |
-| Custo fixo de ~1 ms/geração do OpenMP-GPU | Medido no gcc; causa provável no runtime | Medir com o compilador disponível no NPAD (`nvc`, clang ou gcc) |
-| Sequencial mais lenta em 8192² | Sem explicação | Repetir no NPAD com várias rodadas; se persistir, investigar layout/cache |
-| Ganho do overlap no MPI | Sem efeito numa máquina | Rodar com ranks em **nós diferentes** |
-| Módulos, filas e compiladores do NPAD | A confirmar | `module avail`; documentar no README |
+| `tiled` perde para `basic` na CUDA por causa do L1 | Resultado **confirmado** na A100 (1,4×); a causa segue hipótese | Nsight Compute num job de GPU do NPAD: `l1tex__t_sector_hit_rate.pct` e paradas em barreira, nas duas variantes |
+| CPU satura por banda de memória | **Reforçada**: 16384² para em ~2× de 2 a 16 núcleos; 4096² escala até 8 (11.1) | STREAM com 8 núcleos num chiplet × 8 núcleos espalhados |
+| Efeito de cache com 128 núcleos (512 MiB de L3) | **Nova hipótese** para os 75× em 16384² | Mesmo teste de banda; comparar 16384² com uma grade que não caiba na L3 somada (32768²) |
+| Patamar da escalabilidade fraca a partir de 16 núcleos | **Nova hipótese** (banda por chiplet, NUMA) | Mapear ranks por chiplet e por soquete; medir com `numactl` |
+| 1×128 em 4096² cai para 21,8 (MPI puro: 55,7) | **Nova hipótese** (NUMA: memória de um processo num soquete só) | Repetir com `numactl --interleave=all` ou com 2×64 |
+| `comm_ms` alto em divisões intermediárias | **Reinterpretado**: é espera, não transferência (11.3) | Medir separadamente o tempo de espera e o da troca (ex.: `MPI_Wtime` antes e depois do `Waitall`, por rank) |
+| Custo fixo de ~1 ms/geração do OpenMP-GPU | **Resolvido**: é do runtime do gcc; no `nvc` não existe | — |
+| Mapeamento do OpenMP-GPU | **Resolvido**: uma diretiva por compilador (11.6, PR #16) | — |
+| Sequencial mais lenta em 8192² | **Confirmada** no NPAD (4% a 23%, desvio alto); causa em aberto (11.5) | `perf stat` (falhas de página, dTLB); 8000² e 8256²; THP `never` × `always` |
+| Ganho do overlap no MPI | **Sem efeito** também com 128 núcleos num nó | Rodar com ranks em **nós diferentes** (não feito) |
+| Kernel CUDA não usa a banda da A100 | **Nova hipótese** (~0,3 de ~2 TB/s) | Nsight Compute: vazão de memória e instruções por célula |
+| Módulos, filas e compiladores do NPAD | **Resolvido** (README, seção NPAD; 11.8) | — |
 
 ---
 
@@ -382,3 +396,257 @@ Vazão aproximada em 4096² (bilhões de células/s): sequencial ~6,5 · MPI+Ope
 7. **"Comunicação e sincronização aparecem com P."** `comm_ms` chega a ~17-19% do tempo com 6
    processos numa máquina; com vários nós, o efeito deve crescer — e é aí que a sobreposição
    pode ajudar.
+8. **"Escalabilidade depende do hardware, não só do código."** No EPYC, 16384² para em ~2× até 16
+   núcleos (banda de memória por chiplet) e chega a 75× com 128 (o problema passa a caber nos 512
+   MiB de L3 somados). Mesmo código, curvas bem diferentes por tamanho.
+9. **"Num nó, só o total de núcleos importa."** MPI puro, OpenMP puro e híbrido dão o mesmo speedup
+   com o mesmo P×T (mapa de calor). A divisão híbrida faria diferença com vários nós.
+10. **"Comunicação alta pode ser espera."** O `comm_ms` chegou a 49% sem mudar o tempo total: é
+    sincronização com ranks mais lentos, não custo de transferência.
+11. **"Portabilidade de código não é portabilidade de desempenho."** A mesma diretiva OpenMP foi a
+    melhor no gcc e a pior no `nvc`; com a diretiva certa para cada um, o OpenMP-GPU foi de 0,1× a
+    ~15× a sequencial na A100.
+12. **"A transferência só compensa com trabalho suficiente."** Com 10 gerações, ~70% do tempo da GPU
+    é cópia; com 100, ~22%.
+13. **"Um nó de CPU grande pode ganhar de uma GPU com um kernel simples."** 128 núcleos fizeram o
+    16384² ~2,8× mais rápido que o nosso CUDA na A100, que usa só ~15% da banda da placa. Bom ponto
+    para debater custo, energia e o quanto cada versão foi otimizada.
+
+---
+
+## 11. Resultados no NPAD (07/12/2026)
+
+Rodadas do perfil `slides` (5 medidas por configuração, mediana de `compute_ms`, checksum igual ao
+da sequencial em **todas** as execuções):
+
+| Rodada | Nó | Pasta em `results/experimentos/` |
+|---|---|---|
+| CPU (strong + weak), 146 configurações, 26 min | `amd-512`: 2 × AMD EPYC 7713 (128 núcleos físicos, 8 chiplets de 8 núcleos por soquete, 32 MiB de L3 por chiplet, 512 MiB de L3 no total), nó exclusivo | `20261207-172739_r2n53.npad.internal_slides` |
+| GPU, 48 configurações, 9,5 min (OpenMP-GPU **antes** da correção para o `nvc`) | `gpu-4-a100`: NVIDIA A100-SXM4 80 GB, nó compartilhado | `20261207-172742_gpunode2.npad.internal_slides` |
+| GPU, 48 configurações, 7 min (OpenMP-GPU **corrigido**; é a rodada dos slides) | idem | `20261207-180452_gpunode2.npad.internal_slides` |
+
+Binding conferido no log do job (`--report-bindings`): cada rank em núcleos próprios; com 2×64,
+um rank por soquete.
+
+### 11.1 Escalabilidade forte (CPU)
+
+Melhor divisão P×T para cada número de núcleos; speedup sobre a sequencial (eficiência):
+
+| Núcleos | 4096² | 16384² |
+|---:|---|---|
+| 1 | 1,0 (1,05) | 1,0 (1,02) |
+| 2 | 2,1 (1,04) | 2,0 (0,98) |
+| 4 | 4,1 (1,02) | 2,1 (0,53) |
+| 8 | 7,8 (0,97) | 2,1 (0,26) |
+| 16 | 13,6 (0,85) | 2,3 (0,15) |
+| 32 | 17,8 (0,56) | 5,3 (0,16) |
+| 64 | 41,8 (0,65) | 14,5 (0,23) |
+| 128 | **59,3** (0,46) | **74,7** (0,58) |
+
+- **4096² escala quase linearmente até 8 núcleos** e depois perde eficiência: com 128 núcleos
+  cada rank fica com 32 linhas, e sincronização e comunicação passam a pesar.
+- **16384² estaciona em ~2× entre 2 e 16 núcleos e dispara a partir de 32.** Hipótese (não
+  medida com contadores):
+  - até 8 núcleos tudo roda num chiplet só, cuja ligação com a memória (uma por chiplet) satura;
+    a sequencial vetorizada já usa boa parte dela sozinha;
+  - cada chiplet novo traz a própria ligação e a própria L3, e o tempo volta a cair;
+  - com 128 núcleos, as duas grades de 16384² (512 MiB) cabem nos 512 MiB de L3 somados: o
+    cálculo deixa de depender da memória principal. Daí a eficiência de 0,58 com 128 núcleos,
+    maior que com 16 ou 32.
+  - Na máquina local (6 núcleos, 16 MB de L3) a saturação perto de 4 núcleos é a mesma; o NPAD
+    mostra o outro lado, o efeito de cache ao somar muitos chiplets.
+  - Como conferir: medir banda (STREAM) com 8 núcleos num chiplet só e com 8 núcleos em chiplets
+    diferentes (`--map-by` espalhado); se a hipótese vale, o segundo caso escala bem mais.
+- **Para os slides:** speedup e eficiência não são uma propriedade só do código; dependem de
+  quanto do problema cabe em cache e de quanta banda cada núcleo tem.
+
+### 11.2 MPI × OpenMP: só o total de núcleos importa
+
+No mapa de calor P × T (`strong_heatmap.png`, 16384²), cada diagonal (mesmo P×T) tem praticamente
+o mesmo speedup: com 128 núcleos, 128×1 = 59,7; 64×2 = 68,6; 32×4 = 74,3; 16×8 = 74,7; 8×16 =
+69,3; 1×128 = 67,6. MPI puro e OpenMP puro também ficam juntos no gráfico de speedup.
+
+- **Num nó só, dividir os núcleos entre processos MPI e threads OpenMP quase não muda o
+  resultado.** A troca de halo entre ranks no mesmo nó passa por memória compartilhada e é barata
+  perto do cálculo.
+- A divisão híbrida deve importar com **vários nós** (MPI entre nós, OpenMP dentro). Não medimos:
+  os jobs usam um nó.
+- Exceção em 4096² com 128 núcleos: OpenMP puro (1×128) cai para 21,8, contra 55,7 do MPI puro.
+  Com 4096 linhas para 128 threads de um processo só, cruzando os dois soquetes, a memória de um
+  processo fica num soquete só (first touch) e metade das threads lê do outro (hipótese: NUMA).
+
+### 11.3 Comunicação: `comm_ms` alto é espera, não transferência
+
+16384², halo overlap. `comm_ms` (troca de halo + `Allreduce`, máximo entre os ranks) em relação
+ao `compute_ms`:
+
+| P×T | compute (ms) | comm (ms) | comm / compute |
+|---|---:|---:|---:|
+| 2×8 | 1859 | 11 | 1% |
+| 8×2 | 1847 | 583 | 32% |
+| 16×1 | 1851 | 639 | 35% |
+| 16×2 | 815 | 397 | 49% |
+| 32×2 | 300 | 146 | 48% |
+| 16×8 | 58 | 5 | 9% |
+
+- Com o mesmo número de núcleos, o tempo total é o mesmo (2×8, 4×4, 8×2 e 16×1 ficam todos em
+  ~1,85 s), mas o `comm_ms` vai de 1% a 35%.
+- Ou seja, o `comm_ms` alto **não atrasa o cálculo**: é sobretudo **espera** por ranks mais lentos,
+  que o relógio registra dentro da comunicação. A linha de halo tem só 16 KiB.
+- Hipótese para os ranks desiguais: quando a banda de memória satura (11.1), ranks no mesmo
+  chiplet competem por ela e terminam a geração em tempos diferentes.
+- **Overlap × sendrecv:** o `compute_ms` ficou igual (diferença ≤ 1%) nas 28 divisões. Sem custo
+  real de transferência para esconder, a sobreposição não tem o que ganhar num nó só.
+- **Para os slides:** uma métrica de "comunicação" que inclui espera precisa ser lida junto com o
+  tempo total; o mesmo vale para o desequilíbrio de carga, que aparece como espera.
+
+### 11.4 Escalabilidade fraca (CPU)
+
+8192 colunas × 2048 linhas por núcleo, 100 gerações (MPI puro e OpenMP puro iguais):
+
+| Núcleos | 1 | 2 | 4 | 8 | 16 a 128 |
+|---|---:|---:|---:|---:|---:|
+| compute (ms) | 272 | 282 | 433 | 1018 | ~1900 |
+| eficiência fraca | 1,00 | 0,96 | 0,63 | 0,27 | 0,14 |
+
+- O tempo cresce até 16 núcleos e depois **fica constante até 128**.
+- Leitura (hipótese, a mesma de 11.1): enquanto os núcleos dividem a mesma ligação com a memória, o
+  trabalho por núcleo é o mesmo, mas a banda por núcleo cai; a partir de 16 núcleos cada chiplet
+  novo traz a própria banda, e o tempo para de crescer.
+- Ponto a conferir: por que o patamar é ~1,9 s com 16 núcleos (2 chiplets) e ~1,0 s com 8 (1
+  chiplet). Uma possibilidade é a memória de um soquete (NUMA): as grades grandes passam do que
+  cabe perto dos primeiros chiplets.
+
+### 11.5 Sequencial e o baseline
+
+- **A anomalia de 8192² se repete no NPAD.** A sequencial é mais lenta por célula nesse tamanho, e
+  com desvio-padrão bem maior que nos outros, nas duas máquinas e em todas as rodadas:
+
+  | Rodada | 4096² | 8192² | 16384² | desvio em 8192² (outros tamanhos) |
+  |---|---:|---:|---:|---|
+  | Local, Ryzen 5 5500 (suíte strong) | 6589 | **4463** | 6650 | 164 ms em 1504 (≤ 98) |
+  | NPAD, EPYC 7713 (GPU, 1ª rodada) | 5746 | **5527** | 6256 | 113 ms em 1214 (≤ 10) |
+  | NPAD, EPYC 7713 (GPU, 2ª rodada) | 6016 | **4794** | 6236 | 87 ms em 1400 (≤ 26) |
+
+  Valores em MCUPS (milhões de células por segundo), 100 gerações.
+  - Não é a largura: o weak usa 8192 colunas × 2048 linhas e roda a ~7000 MCUPS na máquina local.
+    Depende do tamanho total da grade (64 MiB por buffer).
+  - Não é ruído de uma máquina só: aparece em dois processadores diferentes.
+  - Já descartados na máquina local (seção 2): pré-tocar o buffer e imitar o layout do MPI.
+  - Hipóteses a testar: páginas grandes transparentes (THP) alocadas ou não conforme o tamanho
+    (o desvio alto sugere algo que varia de execução para execução); conflito de conjuntos de cache
+    ou de TLB com o passo de 8192 bytes entre linhas, que no 8192² se soma a um conjunto de
+    trabalho que não cabe na L3. Como testar: `perf stat` (falhas de página, dTLB) em 8192² ×
+    4096²; rodar 8000² e 8256²; repetir com `THP=never` e `always`.
+  - **Efeito no trabalho:** os speedups em 8192² ficam um pouco inflados (o baseline está ~20% mais
+    lento ali). Os slides de GPU devem destacar 4096², 16384² e 32768², ou avisar isso.
+- **MPI 1×1 × sequencial (NPAD):** a 1×1 ficou 2% a 5% mais rápida (4096²: 264 × 277 ms; 16384²:
+  4198 × 4296 ms). Mesmo kernel; layout de memória um pouco diferente (linhas fantasma). Sem
+  efeito nas conclusões.
+- **Falhas de página na 1ª geração** (seção 2): continuam dentro de `compute_ms` (~1,6% em 100
+  gerações). Correção pendente: tocar o buffer de saída antes do cronômetro.
+
+### 11.6 GPU (A100)
+
+Rodada `20261207-180452_gpunode2.npad.internal_slides`. Speedup sobre a sequencial do mesmo nó:
+
+| N | CUDA basic | CUDA tiled | OpenMP-GPU antes (`nvc`) | OpenMP-GPU corrigido (`nvc`) |
+|---|---:|---:|---:|---:|
+| 1024² | 19,6 | 17,0 | 0,12 | 9,7 |
+| 4096² | 25,9 | 17,9 | 0,49 | 14,1 |
+| 8192² | 33,3 | 24,0 | 1,01 | 20,2 |
+| 16384² | 26,2 | 18,6 | 1,27 | 15,6 |
+| 32768² | 25,7 | 18,3 | 1,64 | 15,5 |
+
+100 gerações, só o cálculo (`compute_ms`). Em 8192² o speedup fica inflado pela anomalia da
+sequencial (11.5).
+
+**CUDA**
+- **`basic` ganha da `tiled` também na A100:** a `tiled` leva 1,4× o tempo da `basic` (na RTX 2060
+  SUPER eram 1,6×). Duas arquiteturas diferentes (Turing e Ampere), o mesmo resultado. A hipótese
+  do cache L1 (seção 3) continua sem profiler; o Nsight Compute pode rodar num job do NPAD.
+- **Vazão:** 147 a 163 bilhões de células/s (RTX 2060 SUPER: 41 a 49), ~3,4× a GPU local. A banda
+  de memória da A100 é ~4,5× a da RTX 2060 SUPER.
+- **O kernel não usa a banda da A100.** 160 bilhões de células/s × ~2 bytes por célula dá ~0,3 TB/s,
+  contra ~2 TB/s da memória da A100. O kernel lê 1 byte por célula, com 9 leituras por célula
+  passando pelo cache; o limite deve ser instrução/latência, não memória (hipótese, sem profiler).
+  Versões com várias células por thread, leituras vetorizadas ou bits empacotados seriam o próximo
+  passo; ficaram fora do escopo.
+
+**OpenMP-GPU: o mapeamento depende do compilador**
+- No NPAD o OpenMP-GPU é compilado com o `nvc` (o gcc 14.2 de lá não tem offload). Com a diretiva
+  pensada para o gcc, o `nvc` deixava cada thread percorrendo uma linha inteira: **mais lento que a
+  sequencial** até 4096² e no máximo 1,7× nos tamanhos grandes.
+- Com `teams loop collapse(2)` só para o `nvc` (`#ifdef __NVCOMPILER`, PR #16), o tempo caiu de 17
+  a 75 vezes: agora o OpenMP-GPU leva ~1,5 a 2× o tempo da CUDA basic e fica perto da `tiled`.
+- No gcc acontece o contrário: o `collapse(2)` deixa tudo até 11× mais lento (seção 5), porque o
+  gcc espalha o `simd` interno pelas threads de um warp e o `collapse` desfaz isso.
+- **O custo fixo de ~1 ms por geração era do runtime do gcc:** com o `nvc`, 1024² × 100 gerações
+  leva 1,9 ms no total (~0,02 ms por geração, como a CUDA).
+- **Para os slides:** "portabilidade de código não é portabilidade de desempenho". O mesmo código
+  OpenMP, com a mesma diretiva, foi o melhor num compilador e o pior no outro.
+
+**Transferência CPU ↔ GPU** (CUDA basic; as outras versões ficam parecidas):
+
+| Gerações | fração do tempo nas cópias | speedup só do cálculo → com cópias (32768²) |
+|---|---:|---|
+| 10 | ~70% | 24,4 → 7,4 |
+| 100 | ~22% | 25,7 → 20,2 |
+
+- Banda efetiva das cópias: ~8 GB/s em 1024² a ~13 GB/s em 32768² (memória do host comum, não
+  fixada; o barramento permite mais). Na máquina local era ~8 GB/s.
+- Com 10 gerações a cópia domina; com 100 ela já pesa só ~1/5. Com mais gerações, o custo se
+  dilui ainda mais: a cópia é feita uma vez, e o cálculo cresce com as gerações.
+- Melhoria possível, fora do escopo: memória fixada (`cudaMallocHost`) para acelerar as cópias.
+
+### 11.7 CPU (128 núcleos) × GPU (A100)
+
+16384², 100 gerações, só o cálculo:
+
+| Versão | compute | bilhões de células/s |
+|---|---:|---:|
+| Sequencial (1 núcleo) | 4296 ms | 6,2 |
+| MPI + OpenMP, 16×8 (128 núcleos) | **58 ms** | **467** |
+| CUDA basic (A100) | 164 ms | 163 |
+| OpenMP-GPU corrigido (A100) | 275 ms | 98 |
+
+- **Um nó de 128 núcleos fez o 16384² ~2,8× mais rápido que o nosso CUDA na A100.** Em 4096²
+  também (4,7 × 10,8 ms).
+- Não é uma conclusão de que "CPU é melhor que GPU": nesse tamanho a CPU se beneficia dos 512 MiB
+  de L3 somados (11.1), e o nosso kernel CUDA não usa a banda da A100 (11.6).
+- Comparação justa precisaria considerar também custo e energia (um nó com 2 processadores de 64
+  núcleos × 1 GPU) e um kernel de GPU otimizado. É um bom ponto de debate.
+
+### 11.8 Problemas de ambiente no NPAD
+
+| Problema | Solução |
+|---|---|
+| `module` não existe em shell não interativo | Jobs com `#!/bin/bash -l`; por `ssh`, `bash -l -c "..."` |
+| Open MPI 5.0.10 do NPAD não linka (falta `libxpmem`) | Open MPI 4.1.8 (mesma série usada localmente, 4.1.6) |
+| `nvcc` 12.6 recusa gcc > 13 | gcc 8.5 do sistema como compilador host (`CUDA_CCBIN=/usr/bin/g++`) |
+| gcc 14.2 do NPAD sem offload para GPU | OpenMP-GPU com o `nvc` 24.11 (e a diretiva própria dele, 11.6) |
+| Sem GPU no nó de login, o `nvc` não acha o driver | Versão do CUDA explícita (`-gpu=cc80,cuda12.6`); o job compila no nó com GPU |
+| Python do sistema é o 3.6 | Módulo `softwares/python/3.13.7-gnu8` |
+| Dois jobs ao mesmo tempo apagavam o `bin/` um do outro | Cada job compila numa cópia própria (`.work/<job>/`); sopas e cache de referência gravados de forma atômica |
+| Nós de computação sem `git` | Commit lido direto de `.git`; "mudanças locais" fica desconhecido no `meta.json` |
+| Partição `gpu-4-a100` pode cancelar jobs após 6 h | Limite do job de GPU em 6 h; perfil `slides` leva ~7 min |
+| QOS preemptível | `raw.csv` gravado a cada execução: o que já rodou fica |
+| Sem matplotlib no NPAD | Gráficos feitos na máquina local, depois de copiar a rodada |
+
+### 11.9 Local × NPAD: o que se confirmou, o que mudou, o que é novo
+
+| Tema | Máquina local (6 núcleos, RTX 2060 SUPER) | NPAD (128 núcleos, A100) | Relação |
+|---|---|---|---|
+| Sequencial (vazão) | 6,6 a 8,2 bilhões de células/s | 5,7 a 6,3 | Um núcleo do Ryzen é mais rápido (clock maior). Por isso os speedups são sempre sobre a sequencial **da mesma máquina** |
+| Anomalia em 8192² | ~30% mais lenta, desvio alto | 4% a 23% mais lenta, desvio alto | **Confirmada**: não é da máquina; causa em aberto (11.5) |
+| CPU satura por banda de memória | ~1,75× com 6 núcleos em 4096² | 16384² para em ~2× de 2 a 16 núcleos; 4096² (cabe na L3 de um chiplet) escala até 8 | **Reforçada** e explicada melhor pela topologia em chiplets; falta STREAM |
+| Efeito de cache em escala | não aparece (16 MB de L3) | 16384² vai a 75× com 128 núcleos (512 MiB de L3) | **Novo** |
+| MPI × OpenMP com o mesmo P×T | resultados próximos | iguais em quase todas as divisões até 128 | **Confirmado**; exceção nova: 1×128 em 4096² (NUMA, hipótese) |
+| Overlap × sendrecv | dentro do ruído | iguais nas 28 divisões | **Confirmado** para 1 nó; vários nós não testados |
+| `comm_ms` | 17 a 19% com P = 6 | até 49%, mas sem mudar o tempo total | **Reinterpretado**: é sobretudo espera, não transferência |
+| Escalabilidade fraca | até 6 núcleos | cresce até 16 núcleos e fica estável até 128 | **Novo**: patamar ligado à banda por chiplet (hipótese) |
+| CUDA `basic` × `tiled` | `tiled` 1,6× mais lenta | `tiled` 1,4× mais lenta | **Confirmado** em outra arquitetura; causa ainda sem profiler |
+| Vazão da CUDA | 41 a 49 bilhões/s | 147 a 163 bilhões/s | ~3,4× (a banda é ~4,5×): o kernel não é limitado pela memória (hipótese) |
+| OpenMP-GPU | gcc: forma "linhas + `simd`" a melhor; ~1 ms fixo por geração | `nvc`: a mesma forma era a pior; `teams loop collapse(2)` 17 a 75× mais rápida, sem custo fixo | **Novo**: o mapeamento ideal depende do compilador; o custo fixo era do gcc |
+| Transferência | ~8 GB/s | ~8 a 13 GB/s; 70% do tempo com 10 gerações, 22% com 100 | **Confirmado**: dados residentes e mais gerações amortizam a cópia |
+| CPU × GPU | 6 núcleos perdem para a GPU | 128 núcleos ganham do nosso CUDA em 4096² e 16384² | **Novo**, com ressalvas (11.7) |
