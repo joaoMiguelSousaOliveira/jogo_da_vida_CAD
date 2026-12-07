@@ -2,7 +2,7 @@
 """
 Gráficos e tabelas dos experimentos (PR 6), a partir da pasta gerada por run_experiments.py.
 
-    python3 tools/plot_experiments.py                          # rodada mais recente (sem _quick)
+    python3 tools/plot_experiments.py                          # rodada mais recente (sem _teste)
     python3 tools/plot_experiments.py results/experimentos/20261207-151824_vinicius
     python3 tools/plot_experiments.py DIR --format png svg -o figuras/
     make plots                                                 # idem, rodada mais recente
@@ -152,10 +152,11 @@ class Run:
 
 # --------------------------------------------------------------------------- figuras
 
-def new_fig(ncols=1, width=6.0, height=4.6, sharey=True):
-    fig, axes = plt.subplots(1, ncols, figsize=(width * ncols + 0.6, height),
+def new_fig(ncols=1, width=6.0, height=4.6, sharey=True, nrows=1):
+    """nrows=1: lista de eixos; nrows>1: lista de linhas (cada uma, lista de eixos)."""
+    fig, axes = plt.subplots(nrows, ncols, figsize=(width * ncols + 0.6, height),
                              sharey=sharey, squeeze=False)
-    return fig, list(axes[0])
+    return fig, (list(axes[0]) if nrows == 1 else [list(r) for r in axes])
 
 
 def finish(fig, run, outdir, name, formats, title, legend_axes=None):
@@ -468,6 +469,10 @@ def fig_gpu(run, outdir, fmts, tables, transfer_version):
             ax.minorticks_off()
             ax.set_xlabel("N (grade N × N)")
             ax.set_title(f"{g} gerações", color=INK2, fontsize=13)
+            if "seq" in versions and not series("seq", g):
+                # a legenda é comum aos painéis: dizer por que a sequencial falta neste
+                ax.text(0.98, 0.03, f"sequencial não medida\ncom {g} gerações", ha="right",
+                        va="bottom", transform=ax.transAxes, fontsize=10, color=INK2)
         axes[0].set_ylabel("compute (ms)" if kind == "tempo" else "MCUPS (milhões de células/s)")
         title = ("GPU: tempo de cálculo por tamanho de grade" if kind == "tempo"
                  else "GPU: vazão (MCUPS) — OpenMP-GPU x CUDA x sequencial")
@@ -475,38 +480,51 @@ def fig_gpu(run, outdir, fmts, tables, transfer_version):
         lax = max(axes, key=lambda a: len(a.get_legend_handles_labels()[1]))
         made.append(finish(fig, run, outdir, f"gpu_{kind}", fmts, title, lax))
 
-    # speedup no número de gerações em que a sequencial foi medida
+    # speedup: uma coluna por número de gerações em que a sequencial foi medida;
+    # linha de cima só o cálculo, linha de baixo com h2d + d2h
     seq_gens = sorted({r["gens"] for r in run.rows("gpu", "seq")})
     if seq_gens:
-        g = 100 if 100 in seq_gens else seq_gens[-1]
-        seqs = {r["w"]: r for r in run.rows("gpu", "seq", gens=g)}
-        ns_max = max(seqs)
-        fig, axes = new_fig(2, width=5.8)
-        for ax, with_tx in zip(axes, (False, True)):
-            for v in GPU_VERSIONS:
-                s = [r for r in series(v, g) if r["w"] in seqs]
-                if not s:
-                    continue
-                x = [r["w"] for r in s]
-                y = [seqs[r["w"]]["compute_ms"] /
-                     (r["compute_ms"] + (r.get("h2d_ms", 0) + r.get("d2h_ms", 0) if with_tx else 0))
-                     for r in s]
-                ax.plot(x, y, **STYLE[v])
-                label_end(ax, x[-1], y[-1], f"{SHORT[v]} {f1(y[-1])}×", STYLE[v]["color"])
-            ax.axhline(1.0, color=AXIS, lw=1.2)
-            ax.annotate("1× = sequencial", (0.01, 1.0), xycoords=("axes fraction", "data"),
-                        xytext=(0, 4), textcoords="offset points", fontsize=10, color=INK2)
-            ax.set_xscale("log", base=2)
+        # largura mínima: com uma coluna só (perfil rapida) o título não caberia
+        fig, grid = new_fig(len(seq_gens), width=max(4.8, 9.6 / len(seq_gens)), height=8.4,
+                            sharey="row", nrows=2)
+        for col, g in enumerate(seq_gens):
+            seqs = {r["w"]: r for r in run.rows("gpu", "seq", gens=g)}
             ns = sorted(seqs)
-            ax.set_xticks(ns, [f"{n // 1024}K" if n >= 1024 else str(n) for n in ns])
-            ax.minorticks_off()
-            ax.set_xlim(min(ns) / 1.3, ns_max * 1.3)
-            ax.set_xlabel("N (grade N × N)")
-            ax.set_ylim(bottom=0)
-            ax.set_title("com h2d + d2h" if with_tx else "só cálculo", color=INK2, fontsize=13)
-        axes[0].set_ylabel("speedup sobre a sequencial")
+            for row, with_tx in enumerate((False, True)):
+                ax = grid[row][col]
+                for v in GPU_VERSIONS:
+                    s_ = [r for r in series(v, g) if r["w"] in seqs]
+                    if not s_:
+                        continue
+                    x = [r["w"] for r in s_]
+                    y = [seqs[r["w"]]["compute_ms"] /
+                         (r["compute_ms"] +
+                          (r.get("h2d_ms", 0) + r.get("d2h_ms", 0) if with_tx else 0))
+                         for r in s_]
+                    ax.plot(x, y, **STYLE[v])
+                    label_end(ax, x[-1], y[-1], f"{SHORT[v]} {f1(y[-1])}×", STYLE[v]["color"])
+                ax.axhline(1.0, color=AXIS, lw=1.2)
+                ax.annotate("1× = sequencial", (0.01, 1.0), xycoords=("axes fraction", "data"),
+                            xytext=(0, 4), textcoords="offset points", fontsize=10, color=INK2)
+                ax.set_xscale("log", base=2)
+                ax.set_xticks(ns, [f"{n // 1024}K" if n >= 1024 else str(n) for n in ns])
+                ax.minorticks_off()
+                ax.set_xlim(min(ns) / 1.3, max(ns) * 1.3)
+                if row == 0:
+                    ax.set_title(f"{g} gerações", color=INK2, fontsize=13)
+                else:
+                    ax.set_xlabel("N (grade N × N)")
+        # eixo y comum a cada linha: limites só depois de todas as colunas plotadas (um
+        # set_ylim no 1º painel desligaria o autoscale da linha inteira)
+        for axrow in grid:
+            top = max(max(l.get_ydata()) for a in axrow for l in a.get_lines()
+                      if len(l.get_ydata()))
+            axrow[0].set_ylim(0, top * 1.1)
+        grid[0][0].set_ylabel("speedup: só cálculo")
+        grid[1][0].set_ylabel("speedup: com h2d + d2h")
+        lax = max((a for r in grid for a in r), key=lambda a: len(a.get_legend_handles_labels()[1]))
         made.append(finish(fig, run, outdir, "gpu_speedup", fmts,
-                           f"GPU: speedup sobre a sequencial ({g} gerações)", axes[0]))
+                           "GPU: speedup sobre a sequencial, por número de gerações", lax))
 
     # fração do tempo em transferência
     tv = transfer_version if any(r["version"] == transfer_version for r in rows) else None
@@ -571,8 +589,9 @@ def fmt_opt(x):
 
 
 def latest_run():
-    runs = sorted(d for d in RESULTS.glob("*_*") if d.is_dir() and not d.name.endswith("_quick")
-                  and (d / "raw.csv").exists())
+    # perfil teste (e o antigo _quick) não serve para os slides: nunca é o padrão
+    runs = sorted(d for d in RESULTS.glob("*_*") if d.is_dir()
+                  and not d.name.endswith(("_quick", "_teste")) and (d / "raw.csv").exists())
     return runs[-1] if runs else None
 
 
@@ -581,7 +600,7 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__.split("\n\n", 1)[1])
     ap.add_argument("rundir", nargs="?", type=Path,
-                    help="pasta de uma rodada (padrão: a mais recente sem _quick)")
+                    help="pasta de uma rodada (padrão: a mais recente que não seja do perfil teste)")
     ap.add_argument("-o", "--outdir", type=Path, help="padrão: RUNDIR/figuras")
     ap.add_argument("--format", nargs="+", default=["png"], choices=["png", "svg", "pdf"])
     ap.add_argument("--transfer-version", default="cuda_basic", choices=GPU_VERSIONS,

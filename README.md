@@ -468,22 +468,43 @@ disponíveis para os experimentos. Esses números são da máquina local e preci
 ## Experimentos
 
 `tools/run_experiments.py` roda a matriz inteira com um comando e grava os resultados em
-`results/experimentos/<data>_<máquina>/`. É de lá que saem os números dos slides.
+`results/experimentos/<data>_<máquina>_<perfil>/`. É de lá que saem os números dos slides.
 
 ```bash
 make && make mpi && make cuda && make omp-gpu OMPGPU_CC=gcc-15
-make experiments                                   # strong + weak + gpu
+make experiments                                   # perfil completa: strong + weak + gpu
+make experiments EXP_PROFILE=rapida                # minutos, para conferir uma mudança
+make experiments EXP_PROFILE=teste                 # segundos, para testar o script
 make experiments EXP_ARGS="--suite strong weak"    # só CPU
 make experiments EXP_ARGS="--suite gpu --versions cuda_tiled omp_gpu --gpu-sizes 4096 16384"
-make experiments EXP_ARGS="--quick"                # matriz mínima, para testar o script
+make experiments EXP_ARGS="--dry-run"              # só lista as configurações, sem rodar
 python3 tools/run_experiments.py --help            # todas as opções
 ```
+
+### Perfis de rodada
+
+Cada perfil é um conjunto de padrões para um propósito; qualquer opção passada em `EXP_ARGS`
+vale por cima dele (ex.: `EXP_PROFILE=rapida EXP_ARGS="--suite gpu"`).
+
+| Perfil | Para quê | O que muda em relação à `completa` | Configurações | Tempo aqui¹ |
+| --- | --- | --- | ---: | --- |
+| `teste` (= `--quick`) | testar o script e a cadeia até os gráficos (`make test-experiments`) | N = 256/512, 10 gerações, núcleos 1/2/4, 2 medidas | 24 | ~10 s |
+| `rapida` | conferir uma mudança de código ou ensaiar a apresentação; **sem baseline** nas gerações grandes | strong 4096 e 8192; weak 4096 colunas × 1024 linhas por núcleo; GPU até 8192², sequencial só em 100 gerações; 3 medidas | 82 | ~3,5 min (medido) |
+| `completa` (padrão) | **os slides**: rodar no NPAD | — (matriz da tabela abaixo, com a sequencial da GPU em **todos** os tamanhos e gerações, inclusive 32768² × 1000) | 131 | ~55 min (estimado²) |
+
+¹ Ryzen 5 5500 (6 núcleos) e RTX 2060 SUPER, no WSL2.
+² A matriz anterior, com a sequencial da GPU só em 100 gerações (119 configurações), levou 34 min
+medidos; a sequencial em 10 e 1000 gerações acrescenta ~20 min, quase todos em 32768² × 1000
+(~2,6 min por execução × 6). Não foi rodada inteira aqui: é a rodada do NPAD.
+
+O perfil entra no nome da pasta. `make plots` sem `PLOT_RUN` usa a rodada mais recente que não
+seja do perfil `teste`.
 
 | Suíte | O que varia | Padrão |
 | --- | --- | --- |
 | `strong` | todas as divisões P×T de cada contagem de núcleos (1×4, 2×2, 4×1 ...), N fixo; halo `overlap` e `sendrecv` com P > 1; sequencial como baseline | N = 4096, 8192, 16384; 100 gerações; núcleos 1, 2, 4, ... até os núcleos **físicos** |
 | `weak` | altura = linhas por núcleo × P×T (trabalho por núcleo constante); MPI puro (c×1) e OpenMP puro (1×c) | largura 8192, 2048 linhas por núcleo, 100 gerações |
-| `gpu` | N e gerações; `cuda_basic`, `cuda_tiled`, `omp_gpu`; sequencial em 100 gerações | N = 1024 ... 32768; 10, 100 e 1000 gerações |
+| `gpu` | N e gerações; `cuda_basic`, `cuda_tiled`, `omp_gpu`; sequencial (baseline) em todos os N e gerações (`--gpu-seq-gens` restringe) | N = 1024 ... 32768; 10, 100 e 1000 gerações |
 
 Todas as configurações usam a mesma sopa (densidade 0,35, semente 42; gerada se faltar),
 1 execução de aquecimento descartada e 5 medidas (`--warmup`, `--runs`). Regras aplicadas a
@@ -535,9 +556,8 @@ Antes do primeiro uso, preencha nos dois scripts o que está marcado **A CONFIRM
 (o `sbatch` recusa o valor de exemplo de propósito), limite de tempo, `--gres` e os
 `module load`.
 
-Custo de referência: a matriz padrão completa (119 configurações, 1 + 5 execuções cada) levou
-34 min numa máquina com Ryzen 5 5500 (6 núcleos) e RTX 2060 SUPER, dos quais a maior parte
-foi a suíte `gpu` em 32768² com 1000 gerações. A matriz `--quick` leva cerca de 10 s.
+Custo: ver a tabela de perfis acima. No NPAD, o limite de 4 h dos `jobs/*.sbatch` cobre o perfil
+`completa` com folga nesta estimativa; ajuste se o nó for mais lento.
 
 ## Gráficos e tabelas
 
@@ -546,7 +566,7 @@ foi a suíte `gpu` em 32768² com 1000 gerações. A matriz `--quick` leva cerca
 recalculados do `raw.csv`.
 
 ```bash
-make plots                                                   # rodada mais recente (sem _quick)
+make plots                                                   # rodada mais recente (fora do perfil teste)
 make plots PLOT_RUN=results/experimentos/<rodada>            # uma rodada específica
 make plots PLOT_ARGS="--format png svg"                      # também SVG (ou pdf)
 make plots PLOT_ARGS="--transfer-version omp_gpu"            # transferência do OpenMP-GPU
@@ -560,7 +580,7 @@ make plots PLOT_ARGS="--transfer-version omp_gpu"            # transferência do
 | `halo_comm` | `comm_ms` com halo `overlap` contra `sendrecv`, no maior N |
 | `weak_eficiencia` | eficiência fraca T(1×1) / T(c) |
 | `gpu_tempo` / `gpu_mcups` | `compute` e vazão contra N, um painel por número de gerações (OpenMP-GPU, CUDA e sequencial) |
-| `gpu_speedup` | speedup sobre a sequencial, só do cálculo e com h2d + d2h |
+| `gpu_speedup` | speedup sobre a sequencial por número de gerações: só do cálculo (em cima) e com h2d + d2h (embaixo) |
 | `gpu_transferencia` | fração do tempo em h2d / cálculo / d2h, por N e gerações |
 
 `tabelas.md` traz as mesmas grandezas em Markdown (vírgula decimal), prontas para os slides: por N
@@ -568,8 +588,10 @@ na escalabilidade forte (com speedup também sobre o MPI 1×1), fraca, halo e GP
 
 Definições: speedup = T_seq / T com a mediana de `compute_ms` (sem I/O) e a `life_seq` medida na
 mesma suíte, N e gerações; eficiência = speedup / (P × T). Sem extrapolação: o speedup da GPU só
-existe nas gerações em que a sequencial foi medida (`--gpu-seq-gens`, padrão 100); nas outras a
-tabela mostra "—". Cada figura leva no rodapé a rodada, o commit e a máquina de onde saiu; cada
+existe onde a sequencial foi medida (no perfil `completa`, em todos os N e gerações; no `rapida`,
+só em 100 gerações); nas outras a tabela mostra "—" e os painéis de tempo e MCUPS avisam
+"sequencial não medida com G gerações". O `gpu_speedup` tem uma coluna por número de gerações
+medido, com o speedup só do cálculo em cima e com h2d + d2h embaixo. Cada figura leva no rodapé a rodada, o commit e a máquina de onde saiu; cada
 versão tem sempre a mesma cor (no máximo três cores por figura, de uma paleta validada para
 daltonismo), a sequencial é cinza e os rótulos de fim de linha trazem o nome da série.
 
