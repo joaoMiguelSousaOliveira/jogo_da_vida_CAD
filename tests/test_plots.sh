@@ -9,6 +9,8 @@
 #   [3] execução com checksum_ok=0 fica fora das contas e é avisada no tabelas.md
 #   [4] rodada só com CPU: figuras de GPU puladas com aviso, sem erro
 #   [5] pasta sem raw.csv: erro de uso
+#   [6] --antes (OpenMP-GPU antes × depois) e --cpu (CPU × GPU): figuras e contas
+#   [7] baseline anômalo (sequencial lenta e instável num N): faixa no gráfico e aviso
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PY="${PLOT_PY:-python3}"
@@ -132,6 +134,81 @@ mkdir "$TMP/vazia"
 "$PY" "$PLOT" "$TMP/vazia" > "$TMP/v.log" 2>&1
 rc=$?
 if [ $rc -eq 2 ]; then ok "erro de uso"; else bad "erro de uso (código $rc)"; fi
+
+echo "[6] Figuras que comparam rodadas (--antes, --cpu)"
+# antes: o OpenMP-GPU 10x mais lento; o resto igual
+mkrun "$TMP/antes" gpu
+"$PY" - "$TMP/antes/raw.csv" <<'PY'
+import csv, sys
+p = sys.argv[1]; rows = list(csv.DictReader(open(p)))
+for r in rows:
+    if r["version"] == "omp_gpu":
+        r["compute_ms"] = str(float(r["compute_ms"]) * 10)
+w = csv.DictWriter(open(p, "w", newline=""), rows[0].keys()); w.writeheader(); w.writerows(rows)
+PY
+mkrun "$TMP/depois" gpu
+if "$PY" "$PLOT" "$TMP/depois" --antes "$TMP/antes" --cpu "$TMP/full" > "$TMP/cmp.log" 2>&1 \
+   && [ -s "$TMP/depois/figuras/gpu_omp_antes_depois.png" ] && [ -s "$TMP/depois/figuras/cpu_x_gpu.png" ]; then
+    ok "gpu_omp_antes_depois e cpu_x_gpu gerados"
+else
+    cat "$TMP/cmp.log"; bad "gpu_omp_antes_depois e cpu_x_gpu gerados"
+fi
+T2="$TMP/depois/figuras/tabelas.md"
+# 128, 100 gerações: seq 800; omp depois 80 (10,00), antes 800 (1,00); ganho 10x; basic 20 (40,00)
+if grep -qF '| 128 | 100 | 1,00 | 10,00 | 10,0× | 40,00 |' "$T2"; then
+    ok "antes × depois: speedups 1,00 → 10,00, ganho 10x, CUDA basic 40,00"
+else
+    bad "antes × depois: $(grep -F '| 128 | 100 |' "$T2" | head -1)"
+fi
+# CPU × GPU, N=64, 10 gerações: seq 1000 ms; maior P×T (4 núcleos) = 1×4 com 200 ms; basic 1 ms
+if grep -F '| 64 | 10 | MPI + OpenMP' "$T2" | grep -qF '| 5,00 |' \
+   && grep -F '| 64 | 10 | CUDA basic' "$T2" | grep -qF '| 1000,00 |'; then
+    ok "CPU × GPU: MPI + OpenMP 4 núcleos 5,00; CUDA basic 1000,00 (sobre a sequencial da CPU)"
+else
+    bad "CPU × GPU: $(grep -F '| 64 | 10 |' "$T2" | tr '\n' ' ')"
+fi
+"$PY" "$PLOT" "$TMP/depois" --antes "$TMP/nao-existe" > "$TMP/ne.log" 2>&1
+rc=$?
+if [ $rc -eq 2 ]; then ok "--antes com pasta inexistente: erro de uso"; else bad "--antes inexistente (código $rc)"; fi
+
+echo "[7] Baseline anômalo"
+"$PY" - "$TMP/anom" <<'PY'
+import csv, json, sys
+from pathlib import Path
+d = Path(sys.argv[1]); d.mkdir()
+cols = ["suite","version","halo","w","h","gens","gens_run","procs","threads","rep","read_ms",
+        "h2d_ms","compute_ms","d2h_ms","write_ms","total_ms","comm_ms","mcups","checksum",
+        "checksum_ref","checksum_ok"]
+rows = []
+for n in (64, 128, 256, 512):
+    for v, base in [("seq", 100.0), ("cuda_basic", 5.0)]:
+        ms = base * (n / 64) ** 2
+        # 256: sequencial 30% mais lenta e instável (desvio ~10%)
+        f = (0.88, 1.0, 1.12) if (v, n) == ("seq", 256) else (0.99, 1.0, 1.01)
+        if (v, n) == ("seq", 256):
+            ms *= 1.43
+        for rep, k in enumerate(f):
+            c = ms * k
+            rows.append(dict(suite="gpu", version=v, halo="", w=n, h=n, gens=100, gens_run=100,
+                procs=1, threads=1, rep=rep, read_ms=1, h2d_ms=1, compute_ms=c, d2h_ms=1,
+                write_ms=1, total_ms=c + 4, comm_ms="", mcups=n * n * 100 / (c * 1e3),
+                checksum="aa", checksum_ref="aa", checksum_ok=1))
+with open(d / "raw.csv", "w", newline="") as f:
+    w = csv.DictWriter(f, cols); w.writeheader(); w.writerows(rows)
+(d / "meta.json").write_text(json.dumps({"cpu": "CPU", "commit": "0123456", "dirty": None}))
+PY
+"$PY" "$PLOT" "$TMP/anom" > "$TMP/anom.log" 2>&1
+A="$TMP/anom/figuras/tabelas.md"
+if grep -q 'Baseline anômalo em 256²' "$A" && [ "$(grep -c 'Baseline anômalo' "$A")" -eq 1 ]; then
+    ok "só o N lento e instável (256²) é avisado"
+else
+    bad "aviso de baseline anômalo: $(grep 'anômalo' "$A")"
+fi
+if grep -q '(sem registro de mudanças não commitadas)' "$A"; then
+    ok "dirty desconhecido continua registrado no tabelas.md"
+else
+    bad "dirty desconhecido no tabelas.md"
+fi
 
 echo
 echo "Resultado: $pass ok, $fail falha(s)"
