@@ -4,12 +4,14 @@
 #   sbatch jobs/npad_cpu.sbatch                                   (na raiz do repositório)
 #   sbatch --export=ALL,EXP_PROFILE=teste jobs/npad_cpu.sbatch     ensaio curto (minutos)
 #   sbatch --export=ALL,EXP_PROFILE=completa jobs/npad_cpu.sbatch  matriz inteira (sem cortes)
+#   sbatch --nodes=2 jobs/npad_cpu.sbatch                          2 nós: ranks divididos entre eles
 #
 # Perfil padrão: slides, a rodada que vai para a apresentação (ver os perfis no README).
 #   sbatch --export=ALL,EXP_ARGS="--suite strong" jobs/npad_cpu.sbatch
 #
 # Nó amd-512: 2 x AMD de 64 núcleos (128 físicos, 256 com SMT), 512 GB. --exclusive: outra
-# carga no mesmo nó invalida a escalabilidade. A QOS da conta (preempt) permite que o
+# carga no mesmo nó invalida a escalabilidade. Com --nodes=K, toda configuração usa os K
+# nós (P múltiplo de K, P/K ranks por nó), pela InfiniBand; a rodada sai em *_Knos. A QOS da conta (preempt) permite que o
 # job seja interrompido; o raw.csv é gravado a cada execução, então o que rodou fica.
 # "#!/bin/bash -l": o `module` do NPAD (Lmod) só existe em shell de login.
 # A conta SLURM NÃO fica no repositório: defina SBATCH_ACCOUNT no ~/.bashrc do NPAD
@@ -65,15 +67,27 @@ make
 make mpi
 make deps || true
 
+NODES="${SLURM_JOB_NUM_NODES:-1}"
+CORES=$((128 * NODES))
+if [ "$NODES" -gt 1 ]; then
+    # {ppn} = P / nós: os ranks se dividem igualmente entre os nós
+    LAUNCH="mpirun -np {procs} --map-by ppr:{ppn}:node:PE={threads} --bind-to core"
+else
+    LAUNCH="mpirun -np {procs} --map-by slot:PE={threads} --bind-to core"
+fi
+echo "nós: $NODES (${SLURM_JOB_NODELIST:-?}); lançador: $LAUNCH"
+
 # Evidência de binding no log do job (o run_experiments descarta a saída dos ranks):
-# onde o mpirun prende cada rank em três divisões típicas (MPI puro, híbrido, quase OpenMP).
-for pt in 128:1 16:8 2:64; do
-    echo "== binding P=${pt%:*} T=${pt#*:}"
-    { mpirun -np "${pt%:*}" --map-by "slot:PE=${pt#*:}" --bind-to core --report-bindings true 2>&1 ||
-        echo "(report-bindings falhou; seguindo)"; } | sed -n '1,3p;$p'
+# onde o mpirun prende cada rank em três divisões típicas (MPI puro, híbrido, 1 rank por
+# nó), e em quantos ranks cada nó ficou.
+for pt in "$CORES:1" "$((16 * NODES)):8" "$NODES:128"; do
+    p="${pt%:*}"; t="${pt#*:}"
+    l="${LAUNCH//\{procs\}/$p}"; l="${l//\{threads\}/$t}"; l="${l//\{ppn\}/$((p / NODES))}"
+    echo "== binding P=$p T=$t: $l"
+    { $l --report-bindings true 2>&1 || echo "(report-bindings falhou; seguindo)"; } |
+        sed -n '1,2p;$p'
+    { $l hostname 2>&1 || true; } | sort | uniq -c | sed 's/^/   ranks por nó: /'
 done
 
-# mpirun do Open MPI dentro da alocação: cada rank preso a {threads} núcleos físicos.
 python3 tools/run_experiments.py --profile "${EXP_PROFILE:-slides}" --suite strong weak \
-    --mpi-launch "mpirun -np {procs} --map-by slot:PE={threads} --bind-to core" \
-    ${EXP_ARGS:-}
+    --nodes "$NODES" --mpi-launch "$LAUNCH" ${EXP_ARGS:-}

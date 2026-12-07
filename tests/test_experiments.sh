@@ -12,7 +12,7 @@
 #   [5] execução que trava: morta no --timeout e relatada como erro
 #   [6] perfis: slides corta strong 8192² e GPU 1000 gerações (sequencial em todos os N);
 #       completa mede a sequencial em todos os N e gerações da GPU, rapida só em 100; opções
-#       explícitas valem por cima do perfil
+#       explícitas valem por cima do perfil; --nodes K: P múltiplo de K
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 2
@@ -188,6 +188,20 @@ if [ "$(dry --profile rapida --suite gpu --gpu-seq-gens 10 | grep '^\[gpu\] seq 
     ok "opção explícita vale por cima do perfil"
 else
     bad "opção explícita vale por cima do perfil"
+fi
+n2="$(dry --suite strong weak --nodes 2 --cores 2 4 --strong-sizes 64 --weak-width 64 --weak-rows 8)"
+if [ "$(echo "$n2" | grep 'mpi_omp' | grep -cE 'P=(1|3|5|7) ')" -eq 0 ] && \
+   echo "$n2" | grep -q 'weak.* P=2 T=2$' && echo "$n2" | grep -q 'weak.* P=4 T=1$' && \
+   ! echo "$n2" | grep -q 'P=1 T=4$'; then
+    ok "--nodes 2: P sempre múltiplo de 2; weak com MPI puro e 1 rank por nó"
+else
+    bad "--nodes 2: divisões P x T"
+fi
+odd="$(dry --nodes 2 --cores 3)"
+if echo "$odd" | grep -q 'múltipla de 2'; then
+    ok "--nodes 2 com --cores ímpar: erro de uso"
+else
+    bad "--nodes 2 com --cores ímpar: erro de uso"
 fi
 if dry --quick | grep -q '^perfil teste:' && [ "$(dry --suite gpu --gpu-seq-gens | grep -c '^\[gpu\] seq ')" -eq 0 ]; then
     ok "--quick = perfil teste; --gpu-seq-gens sem valores = sem sequencial"
