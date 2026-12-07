@@ -7,6 +7,9 @@ Gráficos e tabelas dos experimentos (PR 6), a partir da pasta gerada por run_ex
     python3 tools/plot_experiments.py DIR --format png svg -o figuras/
     make plots                                                 # idem, rodada mais recente
 
+    # figuras que comparam rodadas (para os slides), na pasta da rodada de GPU:
+    python3 tools/plot_experiments.py GPU_DEPOIS --antes GPU_ANTES --cpu CPU
+
 Lê raw.csv (só execuções com checksum_ok=1) e meta.json; recalcula mediana e desvio de
 cada configuração a partir das execuções, para ter barra de erro em qualquer métrica.
 Grava em DIR/figuras/ (ou -o):
@@ -21,6 +24,10 @@ Grava em DIR/figuras/ (ou -o):
   gpu_mcups           vazão (MCUPS) x N: OpenMP-GPU contra CUDA contra sequencial
   gpu_speedup         speedup sobre a sequencial: só cálculo e com as transferências
   gpu_transferencia   fração do tempo em h2d / cálculo / d2h, por N e gerações
+  gpu_omp_antes_depois  (--antes) speedup do OpenMP-GPU em duas rodadas de GPU, com a CUDA
+                      basic de referência: o efeito de uma mudança no OpenMP-GPU
+  cpu_x_gpu           (--cpu) vazão no mesmo problema: sequencial, MPI + OpenMP com o maior
+                      número de núcleos (da rodada de CPU) e as versões de GPU
   tabelas.md          tabelas em Markdown das mesmas grandezas, prontas para os slides
 
 Definições (todas com a MEDIANA de compute_ms, que exclui I/O):
@@ -28,6 +35,10 @@ Definições (todas com a MEDIANA de compute_ms, que exclui I/O):
   eficiência  E = S / (P x T)
   fraca       E_f(c) = T(1x1) / T(c), mesma largura e c vezes mais linhas
 Suítes ou versões ausentes na rodada são puladas, com aviso.
+
+Baseline anômalo: num tamanho em que a sequencial ficou ao mesmo tempo lenta (vazão abaixo de
+90% da mediana dela nas mesmas gerações) e instável (desvio acima de 3%), o speedup fica
+inflado. O gpu_speedup marca esses tamanhos com uma faixa e uma nota, e o tabelas.md avisa.
 """
 import argparse
 import csv
@@ -143,7 +154,8 @@ class Run:
 
     def source(self):
         m = self.meta
-        commit = (m.get("commit") or "?")[:7] + {True: "+mudanças", None: "?"}.get(m.get("dirty"), "")
+        # dirty None (job sem git): o tabelas.md registra; no rodapé dos slides, sem marca
+        commit = (m.get("commit") or "?")[:7] + ("+mudanças" if m.get("dirty") else "")
         gpu = (m.get("gpu") or "").split(",")[0]
         bits = [self.dir.name, f"commit {commit}", m.get("cpu", "?"),
                 f"{m.get('physical_cores_allowed', '?')} núcleos"]
@@ -159,13 +171,13 @@ def new_fig(ncols=1, width=6.0, height=4.6, sharey=True, nrows=1):
     return fig, (list(axes[0]) if nrows == 1 else [list(r) for r in axes])
 
 
-def finish(fig, run, outdir, name, formats, title, legend_axes=None):
+def finish(fig, run, outdir, name, formats, title, legend_axes=None, source=None):
     """Título na 1ª linha, legenda na 2ª (à esquerda), gráficos, fonte no rodapé."""
     w_in, h_in = fig.get_size_inches()
     top = 1 - (1.05 if legend_axes is not None else 0.6) / h_in
     fig.text(0.01, 1 - 0.12 / h_in, title, fontsize=17, color=INK, ha="left", va="top")
-    fig.text(0.01, 0.04 / h_in, run.source(), fontsize=9, color=INK2, ha="left", va="bottom",
-             wrap=True)
+    fig.text(0.01, 0.04 / h_in, source or run.source(), fontsize=9, color=INK2, ha="left",
+             va="bottom", wrap=True)
     if legend_axes is not None:
         h, l = legend_axes.get_legend_handles_labels()
         fig.legend(h, l, loc="upper left", ncol=len(l), bbox_to_anchor=(0.003, 1 - 0.5 / h_in),
@@ -467,6 +479,27 @@ def fig_weak(run, outdir, fmts, tables):
     return made
 
 
+SLOW_REL, SLOW_SD = 0.90, 0.03
+
+
+def slow_baseline(run, suite):
+    """{(N, gerações): fração mais lenta} onde a sequencial ficou lenta E instável.
+
+    Lenta: vazão abaixo de SLOW_REL x a mediana da sequencial nas mesmas gerações.
+    Instável: desvio acima de SLOW_SD x a mediana do tempo. As duas juntas separam uma
+    anomalia (ex.: 8192², ACHADOS_HPC.md 11.5) de um tamanho só um pouco mais lento."""
+    out = {}
+    for g in sorted({r["gens"] for r in run.rows(suite, "seq")}):
+        seqs = [r for r in run.rows(suite, "seq", gens=g) if r["w"] == r["h"]]
+        if len(seqs) < 3:
+            continue
+        med = statistics.median(r["mcups"] for r in seqs)
+        for r in seqs:
+            if r["mcups"] < SLOW_REL * med and r["compute_ms_sd"] > SLOW_SD * r["compute_ms"]:
+                out[(r["w"], g)] = (1 - r["mcups"] / med, r["compute_ms_sd"] / r["compute_ms"])
+    return out
+
+
 def fig_gpu(run, outdir, fmts, tables, transfer_version):
     rows = run.rows("gpu")
     if not rows:
@@ -552,6 +585,18 @@ def fig_gpu(run, outdir, fmts, tables, transfer_version):
             top = max(max(l.get_ydata()) for a in axrow for l in a.get_lines()
                       if len(l.get_ydata()))
             axrow[0].set_ylim(0, top * 1.1)
+        # baseline anômalo: faixa nas duas linhas, nota na de cima
+        slow = slow_baseline(run, "gpu")
+        for col, g in enumerate(seq_gens):
+            for (n, gg), (frac, _sd) in slow.items():
+                if gg != g:
+                    continue
+                for row in (0, 1):
+                    grid[row][col].axvspan(n / 1.25, n * 1.25, color=GRID, alpha=0.7, lw=0,
+                                           zorder=0)
+                grid[0][col].text(n, 0.03, f"sequencial\n{100 * frac:.0f}% mais lenta\nneste N",
+                                  transform=grid[0][col].get_xaxis_transform(), ha="center",
+                                  va="bottom", fontsize=9, color=INK2)
         grid[0][0].set_ylabel("speedup: só cálculo")
         grid[1][0].set_ylabel("speedup: com h2d + d2h")
         lax = max((a for r in grid for a in r), key=lambda a: len(a.get_legend_handles_labels()[1]))
@@ -603,7 +648,130 @@ def fig_gpu(run, outdir, fmts, tables, transfer_version):
                 lines.append(f"| {n} | {STYLE[v]['label']} | {f1(r.get('h2d_ms', 0))} "
                              f"| {f1(r['compute_ms'])} | {f1(r['compute_ms_sd'])} "
                              f"| {f1(r.get('d2h_ms', 0))} | {r['mcups']:.0f} | {s1} | {s2} |")
+        for (n, gg), (frac, sd) in sorted(slow_baseline(run, "gpu").items()):
+            if gg == g:
+                lines += ["", f"**Baseline anômalo em {n}²:** a sequencial ficou "
+                          f"{100 * frac:.0f}% mais lenta que a mediana dela (desvio de "
+                          f"{100 * sd:.0f}%); os speedups desse tamanho ficam inflados."]
         tables.append("\n".join(lines))
+    return made
+
+
+def seq_speedups(run, version, g):
+    """{N: speedup sobre a sequencial} da suíte gpu, só onde a sequencial foi medida."""
+    seqs = {r["w"]: r["compute_ms"] for r in run.rows("gpu", "seq", gens=g)}
+    return {r["w"]: seqs[r["w"]] / r["compute_ms"]
+            for r in run.rows("gpu", version, gens=g) if r["w"] in seqs}
+
+
+def fig_omp_before_after(run, before, outdir, fmts, tables, labels):
+    """Speedup do OpenMP-GPU em duas rodadas (antes e depois de uma mudança)."""
+    gens = sorted({r["gens"] for r in run.rows("gpu", "seq")}
+                  & {r["gens"] for r in before.rows("gpu", "seq")})
+    gens = [g for g in gens if seq_speedups(run, "omp_gpu", g)
+            and seq_speedups(before, "omp_gpu", g)]
+    if not gens:
+        print("aviso: --antes sem OpenMP-GPU e sequencial nas mesmas gerações nas duas "
+              "rodadas; gpu_omp_antes_depois pulada", file=sys.stderr)
+        return []
+    lab_before, lab_after = labels
+    fig, axes = new_fig(len(gens), width=4.8)
+    lines = ["### OpenMP-GPU: antes × depois", "",
+             f"Antes: `{before.dir.name}`. Depois: `{run.dir.name}`. Speedup sobre a sequencial "
+             "da mesma rodada (só cálculo).", "",
+             "| N | gerações | antes | depois | ganho (antes / depois, em tempo) | CUDA basic |",
+             "| ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for ax, g in zip(axes, gens):
+        a, b = seq_speedups(before, "omp_gpu", g), seq_speedups(run, "omp_gpu", g)
+        c = seq_speedups(run, "cuda_basic", g)
+        ns = sorted(set(a) & set(b))
+        for sp, lab, ls, fill in ((a, lab_before, "--", SURFACE), (b, lab_after, "-", SLOT[2])):
+            y = [sp[n] for n in ns]
+            ax.plot(ns, y, color=SLOT[2], marker="^", ls=ls, mfc=fill, mec=SLOT[2],
+                    label=f"OpenMP-GPU: {lab}")
+            label_end(ax, ns[-1], y[-1], f"{f1(y[-1])}×", INK)
+        if c:
+            cn = sorted(n for n in c if n in ns)
+            ax.plot(cn, [c[n] for n in cn], color=SLOT[0], marker="o", lw=1.5, alpha=0.8,
+                    label="CUDA basic (referência)")
+        ax.axhline(1.0, color=AXIS, lw=1.2)
+        ax.annotate("1× = sequencial", (0.01, 1.0), xycoords=("axes fraction", "data"),
+                    xytext=(0, 4), textcoords="offset points", fontsize=10, color=INK2)
+        ax.set_xscale("log", base=2)
+        ax.set_yscale("log")
+        log_axis(ax, (1, 2, 5))
+        ax.set_xticks(ns, [f"{n // 1024}K" if n >= 1024 else str(n) for n in ns])
+        ax.minorticks_off()
+        ax.set_xlim(min(ns) / 1.3, max(ns) * 1.3)
+        ax.set_xlabel("N (grade N × N)")
+        ax.set_title(f"{g} gerações", color=INK2, fontsize=13)
+        for n in ns:
+            lines.append(f"| {n} | {g} | {br(a[n])} | {br(b[n])} | {f1(b[n] / a[n])}× "
+                         f"| {br(c[n]) if n in c else '—'} |")
+    axes[0].set_ylabel("speedup sobre a sequencial (log)")
+    src = f"Fontes: antes {before.dir.name} · depois {run.dir.name} · " \
+          f"{(run.meta.get('gpu') or '').split(',')[0]}"
+    made = [finish(fig, run, outdir, "gpu_omp_antes_depois", fmts,
+                   "OpenMP-GPU: speedup antes × depois", axes[0], source=src)]
+    tables.append("\n".join(lines))
+    return made
+
+
+def fig_cpu_gpu(run, cpu, outdir, fmts, tables):
+    """Vazão no mesmo problema: CPU (sequencial e o maior P×T) contra as versões de GPU."""
+    common = []
+    for r in cpu.rows("strong", "seq"):
+        n, g = r["w"], r["gens"]
+        if any(run.one("gpu", v, w=n, h=n, gens=g) for v in GPU_VERSIONS):
+            common.append((n, g))
+    if not common:
+        print("aviso: --cpu sem N e gerações em comum entre a suíte strong e a gpu; "
+              "cpu_x_gpu pulada", file=sys.stderr)
+        return []
+    common.sort()
+    ncores = max(r["procs"] * r["threads"] for r in cpu.rows("strong", "mpi_omp"))
+    cpu_name = cpu.meta.get("cpu", "CPU")
+    gpu_name = (run.meta.get("gpu") or "GPU").split(",")[0]
+    fig, axes = new_fig(len(common), width=5.6, height=5.2, sharey=False)
+    lines = ["### CPU × GPU no mesmo problema", "",
+             f"CPU: `{cpu.dir.name}` ({cpu_name}). GPU: `{run.dir.name}` ({gpu_name}). Só "
+             "cálculo; speedup sobre a sequencial da rodada de CPU.", "",
+             "| N | gerações | versão | compute (ms) | bilhões de células/s | speedup |",
+             "| ---: | ---: | --- | ---: | ---: | ---: |"]
+    for ax, (n, g) in zip(axes, common):
+        seq = cpu.one("strong", "seq", w=n, h=n, gens=g)
+        par = min((r for r in cpu.rows("strong", "mpi_omp", w=n, h=n, gens=g)
+                   if r["procs"] * r["threads"] == ncores), key=lambda r: r["compute_ms"],
+                  default=None)
+        bars = [("Sequencial\n(1 núcleo)", seq, INK2)]
+        if par:
+            bars.append((f"MPI + OpenMP\n({ncores} núcleos,\n{par['procs']}×{par['threads']})",
+                         par, INK))
+        for v in GPU_VERSIONS:
+            r = run.one("gpu", v, w=n, h=n, gens=g)
+            if r:
+                bars.append((STYLE[v]["label"].replace(" ", "\n", 1), r, STYLE[v]["color"]))
+        vals = [n * n * g / r["compute_ms"] / 1e6 for _, r, _ in bars]
+        x = range(len(bars))
+        ax.bar(x, vals, width=0.65, color=[c for _, _, c in bars], edgecolor=SURFACE,
+               linewidth=1.5)
+        for i, v in zip(x, vals):
+            ax.annotate(f1(v), (i, v), xytext=(0, 4), textcoords="offset points",
+                        ha="center", va="bottom", fontsize=11, color=INK)
+        ax.set_xticks(list(x), [lab for lab, _, _ in bars], fontsize=10)
+        ax.set_ylim(0, max(vals) * 1.15)
+        ax.grid(axis="x", visible=False)
+        ax.set_title(f"N = {n}², {g} gerações", color=INK2, fontsize=13)
+        for (lab, r, _), v in zip(bars, vals):
+            lines.append(f"| {n} | {g} | {lab.replace(chr(10), ' ')} | {f1(r['compute_ms'])} "
+                         f"| {f1(v)} | {br(seq['compute_ms'] / r['compute_ms'])} |")
+    axes[0].set_ylabel("bilhões de células/s")
+    src = (f"Fontes: CPU {cpu.dir.name} · {cpu_name} · {ncores} núcleos  |  "
+           f"GPU {run.dir.name} · {gpu_name}")
+    made = [finish(fig, run, outdir, "cpu_x_gpu", fmts,
+                   f"CPU ({ncores} núcleos) × GPU: vazão no mesmo problema (só cálculo)",
+                   source=src)]
+    tables.append("\n".join(lines))
     return made
 
 
@@ -637,6 +805,14 @@ def main():
     ap.add_argument("--format", nargs="+", default=["png"], choices=["png", "svg", "pdf"])
     ap.add_argument("--transfer-version", default="cuda_basic", choices=GPU_VERSIONS,
                     help="versão do gráfico de transferência (padrão cuda_basic)")
+    ap.add_argument("--antes", type=Path, metavar="RODADA",
+                    help="outra rodada de GPU: gera gpu_omp_antes_depois (OpenMP-GPU antes × "
+                         "depois de uma mudança; RUNDIR é o depois)")
+    ap.add_argument("--rotulos", nargs=2, default=["antes", "depois"], metavar=("ANTES", "DEPOIS"),
+                    help="nomes das duas rodadas na legenda do gpu_omp_antes_depois")
+    ap.add_argument("--cpu", type=Path, metavar="RODADA",
+                    help="rodada com a suíte strong: gera cpu_x_gpu (vazão da CPU com o maior "
+                         "número de núcleos contra a GPU, nos N em comum)")
     args = ap.parse_args()
 
     rundir = args.rundir or latest_run()
@@ -656,6 +832,16 @@ def main():
     made += fig_halo(run, outdir, args.format, tables)
     made += fig_weak(run, outdir, args.format, tables)
     made += fig_gpu(run, outdir, args.format, tables, args.transfer_version)
+    for opt in ("antes", "cpu"):
+        other = getattr(args, opt)
+        if other and not (other / "raw.csv").exists():
+            print(f"--{opt}: {other}/raw.csv não existe", file=sys.stderr)
+            return 2
+    if args.antes:
+        made += fig_omp_before_after(run, Run(args.antes), outdir, args.format, tables,
+                                     args.rotulos)
+    if args.cpu:
+        made += fig_cpu_gpu(run, Run(args.cpu), outdir, args.format, tables)
 
     m = run.meta
     head = [f"# Resultados — {rundir.name}", "",

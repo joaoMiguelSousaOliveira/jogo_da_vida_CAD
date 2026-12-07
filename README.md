@@ -663,6 +663,28 @@ make plots PLOT_ARGS="--transfer-version omp_gpu"            # transferência do
 | `gpu_tempo` / `gpu_mcups` | `compute` e vazão contra N, um painel por número de gerações (OpenMP-GPU, CUDA e sequencial) |
 | `gpu_speedup` | speedup sobre a sequencial por número de gerações: só do cálculo (em cima) e com h2d + d2h (embaixo) |
 | `gpu_transferencia` | fração do tempo em h2d / cálculo / d2h, por N e gerações |
+| `gpu_omp_antes_depois` (`--antes`) | speedup do OpenMP-GPU em duas rodadas de GPU (antes e depois de uma mudança), com a CUDA basic de referência |
+| `cpu_x_gpu` (`--cpu`) | vazão no mesmo problema: sequencial, MPI + OpenMP com o maior número de núcleos (da rodada de CPU) e as versões de GPU, nos N e gerações em comum |
+
+**Figuras dos slides.** As rodadas de CPU e de GPU do NPAD saem em pastas separadas. As figuras
+de cada suíte saem de `make plots` em cada pasta; as duas que comparam rodadas saem na pasta da
+rodada de GPU:
+
+```bash
+E=results/experimentos
+CPU=$E/20261207-172739_r2n53.npad.internal_slides         # CPU, 128 núcleos
+GPU=$E/20261207-180452_gpunode2.npad.internal_slides      # GPU, OpenMP-GPU corrigido
+ANTES=$E/20261207-172742_gpunode2.npad.internal_slides    # GPU, OpenMP-GPU antes da correção
+make plots PLOT_RUN=$CPU
+make plots PLOT_RUN=$GPU PLOT_ARGS="--antes $ANTES --cpu $CPU --rotulos 'diretiva do gcc' 'teams loop collapse(2)'"
+```
+
+(As pastas de resultados não são versionadas: copie-as do NPAD, ver a seção NPAD.)
+
+**Baseline anômalo.** Num tamanho em que a sequencial ficou ao mesmo tempo lenta (vazão abaixo de
+90% da mediana dela) e instável (desvio acima de 3%), o speedup fica inflado. O `gpu_speedup`
+marca esse N com uma faixa cinza e a nota "sequencial X% mais lenta neste N", e o `tabelas.md`
+avisa. Nas rodadas do NPAD isso acontece em 8192² (ver a seção 11.5 do `ACHADOS_HPC.md`).
 
 `tabelas.md` traz as mesmas grandezas em Markdown (vírgula decimal), prontas para os slides: por N
 na escalabilidade forte (com speedup também sobre o MPI 1×1), fraca, halo e GPU por gerações.
