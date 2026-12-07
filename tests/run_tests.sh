@@ -194,9 +194,21 @@ for w in 1 2 3 4 5 7 8 9 15 16 17 18 19 31 32 33 34 35 63 64 65 66 67 100; do
                 narrow_bad=$((narrow_bad + 1)); echo "        oraculo falhou em ${w}x${h}, $gens geracao(oes)"; continue
             fi
             rm -f "$TMP/nout.bin"
-            if ! sim "$TMP/nsoup.bin" "$TMP/nout.bin" "$gens" || ! same "$TMP/nref.bin" "$TMP/nout.bin"; then
+            if sim "$TMP/nsoup.bin" "$TMP/nout.bin" "$gens"; then
+                if ! same "$TMP/nref.bin" "$TMP/nout.bin"; then
+                    narrow_bad=$((narrow_bad + 1))
+                    echo "        diverge do oraculo: ${w}x${h}, $gens geracao(oes)"
+                fi
+            else
+                sim_status=$?
                 narrow_bad=$((narrow_bad + 1))
-                echo "        diverge do oraculo: ${w}x${h}, $gens geracao(oes)"
+                echo "        falha do simulador: ${w}x${h}, ${gens} geracao(oes) (exit=$sim_status)"
+                if [[ -s "$TMP/sim.err" ]]; then
+                    echo "        diagnostico do simulador:"
+                    sed 's/^/          /' "$TMP/sim.err"
+                else
+                    echo "          stderr vazio"
+                fi
             fi
         done
     done
