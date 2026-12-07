@@ -624,10 +624,22 @@ squeue -u $USER                                                # acompanhar
 sbatch jobs/npad_cpu.sbatch                                     # perfil slides (apresentação)
 sbatch jobs/npad_gpu.sbatch
 sbatch --export=ALL,EXP_PROFILE=completa jobs/npad_cpu.sbatch  # matriz inteira, se precisar
+sbatch --nodes=2 jobs/npad_cpu.sbatch                          # perfil slides em 2 nós
 ```
 
 O job de CPU começa registrando no log onde o `mpirun` prende cada rank (`--report-bindings`,
 em P×T = 128×1, 16×8 e 2×64), como evidência de que não há dois ranks no mesmo núcleo.
+
+**Vários nós.** Com `sbatch --nodes=K`, o job passa `--nodes K` ao `run_experiments.py`:
+- toda configuração usa os K nós: P é múltiplo de K e os ranks se dividem igualmente
+  (`--map-by ppr:{ppn}:node:PE={threads}`, com `{ppn}` = P / K), pela InfiniBand;
+- os núcleos vão até K × 128; a série "OpenMP puro" vira "1 rank por nó" (K × c/K), e a
+  eficiência fraca usa a sequencial como T(1), porque não há 1×1;
+- o log registra o binding e quantos ranks ficaram em cada nó;
+- a rodada sai em `results/experimentos/<data>_<nó>_<perfil>_Knos/`.
+
+Para comparar com a rodada de 1 nó (mesmo número de núcleos, melhor divisão P×T em cada uma):
+`make plots PLOT_RUN=<rodada de 2 nós> PLOT_ARGS="--um-no <rodada de 1 nó>"` gera `strong_nos`.
 
 A saída de cada job fica em `life-cpu-<job>.out` / `life-gpu-<job>.out` e a rodada em
 `results/experimentos/<data>_<nó>_<perfil>/`. Para os gráficos, na máquina local:
@@ -664,9 +676,12 @@ make plots PLOT_ARGS="--transfer-version omp_gpu"            # transferência do
 | `gpu_speedup` | speedup sobre a sequencial por número de gerações: só do cálculo (em cima) e com h2d + d2h (embaixo) |
 | `gpu_transferencia` | fração do tempo em h2d / cálculo / d2h, por N e gerações |
 | `gpu_omp_antes_depois` (`--antes`) | speedup do OpenMP-GPU em duas rodadas de GPU (antes e depois de uma mudança), com a CUDA basic de referência |
+| `strong_nos` (`--um-no`) | melhor speedup por número de núcleos na rodada de 1 nó e na de vários nós (ver a seção NPAD) |
 | `cpu_x_gpu` (`--cpu`) | vazão no mesmo problema: sequencial, MPI + OpenMP com o maior número de núcleos (da rodada de CPU) e as versões de GPU, nos N e gerações em comum |
 
-**Figuras dos slides.** As rodadas de CPU e de GPU do NPAD saem em pastas separadas. As figuras
+**Figuras dos slides.** As figuras finais do NPAD já geradas ficam versionadas em
+[`figuras_slides/`](figuras_slides/), com um índice de qual usar em cada slide. As rodadas de CPU
+e de GPU do NPAD saem em pastas separadas. As figuras
 de cada suíte saem de `make plots` em cada pasta; as duas que comparam rodadas saem na pasta da
 rodada de GPU:
 
@@ -675,7 +690,9 @@ E=results/experimentos
 CPU=$E/20261207-172739_r2n53.npad.internal_slides         # CPU, 128 núcleos
 GPU=$E/20261207-180452_gpunode2.npad.internal_slides      # GPU, OpenMP-GPU corrigido
 ANTES=$E/20261207-172742_gpunode2.npad.internal_slides    # GPU, OpenMP-GPU antes da correção
+NOS2=$E/20261207-183835_r2n00.npad.internal_slides_2nos   # CPU em 2 nós, 256 núcleos
 make plots PLOT_RUN=$CPU
+make plots PLOT_RUN=$NOS2 PLOT_ARGS="--um-no $CPU"
 make plots PLOT_RUN=$GPU PLOT_ARGS="--antes $ANTES --cpu $CPU --rotulos 'diretiva do gcc' 'teams loop collapse(2)'"
 ```
 

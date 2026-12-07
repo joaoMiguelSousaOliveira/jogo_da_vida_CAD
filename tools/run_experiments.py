@@ -188,6 +188,8 @@ def machine_meta(args, ncores, cpus, inputs, mpi_launch):
         "cpu": cpu,
         "logical_cpus_allowed": len(cpus),
         "physical_cores_allowed": ncores,
+        "nodes": args.nodes,
+        "slurm_nodelist": os.environ.get("SLURM_JOB_NODELIST"),
         "mem_total_gib": round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30, 1),
         "gpu": cmd_out(["nvidia-smi", "--query-gpu=name,driver_version,memory.total,compute_cap",
                         "--format=csv,noheader"]),
@@ -252,6 +254,7 @@ class Runner:
         self.args = args
         self.bins = bins
         self.mpi_launch = args.mpi_launch
+        self.nodes = args.nodes
         self.pin = pin_prefix()
         self.ref_path = args.ref_cache
         try:
@@ -278,7 +281,8 @@ class Runner:
         if version == "mpi_omp":
             env["OMP_NUM_THREADS"] = str(threads)
             env["LIFE_HALO"] = halo
-            launch = self.mpi_launch.format(procs=procs, threads=threads)
+            launch = self.mpi_launch.format(procs=procs, threads=threads,
+                                            ppn=procs // self.nodes, nodes=self.nodes)
             return shlex.split(launch) + [exe] + args, env
         env["OMP_NUM_THREADS"] = "1"
         if version == "omp_gpu":
@@ -404,31 +408,42 @@ def splits(c):
     return [(p, c // p) for p in range(1, c + 1) if c % p == 0]
 
 
-def default_cores(ncores):
+def default_cores(ncores, nodes=1):
+    """Potências de 2 até ncores (e ncores); com K nós, só contagens >= K (1 rank por nó)."""
     cs, c = [], 1
     while c < ncores:
         cs.append(c)
         c *= 2
-    return cs + [ncores]
+    return [c for c in cs + [ncores] if c >= nodes]
 
 
 def plan(args, ncores):
-    """Lista de configurações: (suite, version, w, h, gens, procs, threads, halo)."""
-    cores = args.cores or default_cores(ncores)
+    """Lista de configurações: (suite, version, w, h, gens, procs, threads, halo).
+
+    Com --nodes K > 1, toda configuração usa os K nós: P é múltiplo de K e os ranks são
+    divididos igualmente ({ppn} = P / K no lançador). Assim cada medição cruza a rede; o
+    caso de 1 nó é outra rodada (--nodes 1)."""
+    k = args.nodes
+    cores = args.cores or default_cores(ncores, k)
     jobs = []
     if "strong" in args.suite:
         for n in args.strong_sizes:
             jobs.append(("strong", "seq", n, n, args.strong_gens, 1, 1, ""))
             for c in cores:
                 for p, t in splits(c):
+                    if p % k:
+                        continue
                     for halo in (args.halo if p > 1 else args.halo[:1]):
                         jobs.append(("strong", "mpi_omp", n, n, args.strong_gens, p, t, halo))
     if "weak" in args.suite:
         w, g = args.weak_width, args.weak_gens
         jobs.append(("weak", "seq", w, args.weak_rows, g, 1, 1, ""))
         for c in cores:
+            if c % k:
+                continue
             h = args.weak_rows * c
-            for p, t in sorted({(c, 1), (1, c)}):
+            # MPI puro (c x 1) e o máximo de OpenMP: 1 rank por nó (K x c/K)
+            for p, t in sorted({(c, 1), (k, c // k)}):
                 jobs.append(("weak", "mpi_omp", w, h, g, p, t, args.halo[0]))
     if "gpu" in args.suite:
         for n in args.gpu_sizes:
@@ -451,8 +466,11 @@ def parse_args(ncores):
     ap.add_argument("--quick", action="store_true", help="o mesmo que --profile teste")
     ap.add_argument("--runs", type=int, default=5, help="execuções medidas (padrão 5)")
     ap.add_argument("--warmup", type=int, default=1, help="execuções descartadas (padrão 1)")
+    ap.add_argument("--nodes", type=int, default=1,
+                    help="nós da alocação (padrão 1). Com K > 1, P é múltiplo de K e os ranks "
+                         "se dividem igualmente entre os nós; núcleos = K x os deste nó")
     ap.add_argument("--cores", type=int, nargs="+",
-                    help=f"contagens P*T (padrão: potências de 2 até {ncores}, e {ncores})")
+                    help="contagens P*T (padrão: potências de 2 até os núcleos físicos, e eles)")
     ap.add_argument("--strong-sizes", type=int, nargs="+", default=[4096, 8192, 16384])
     ap.add_argument("--strong-gens", type=int, default=100)
     ap.add_argument("--weak-width", type=int, default=8192)
@@ -469,10 +487,10 @@ def parse_args(ncores):
                          "as de --gpu-gens; sem valores: nenhuma)")
     ap.add_argument("--versions", nargs="+", choices=GPU_VERSIONS, default=GPU_VERSIONS,
                     help="versões de GPU")
-    ap.add_argument("--mpi-launch",
-                    default="mpirun -np {procs} --map-by slot:PE={threads} --bind-to core",
-                    help="lançador MPI ({procs} e {threads} são substituídos); no SLURM, "
-                         "ex.: 'srun -n {procs} -c {threads} --cpu-bind=cores'")
+    ap.add_argument("--mpi-launch", default=None,
+                    help="lançador MPI ({procs}, {threads}, {ppn} = ranks por nó e {nodes} são "
+                         "substituídos). Padrão: 'mpirun -np {procs} --map-by slot:PE={threads} "
+                         "--bind-to core'; com --nodes > 1, '--map-by ppr:{ppn}:node:PE={threads}'")
     ap.add_argument("--bin", action="append", default=[], metavar="VERSAO=CAMINHO",
                     help="usa outro binário para uma versão (ex.: omp_gpu=bin/life_omp_gpu_nvc)")
     ap.add_argument("--ref-cache", type=Path, default=RESULTS / "ref_checksums.json",
@@ -483,19 +501,29 @@ def parse_args(ncores):
                     help="só lista as configurações que seriam rodadas e sai")
     pre = ap.parse_known_args()[0]
     profile = "teste" if pre.quick else pre.profile
+    if pre.nodes < 1:
+        ap.error("--nodes espera um inteiro >= 1")
+    ncores *= pre.nodes             # nós iguais (partição homogênea)
     # Só troca os padrões: o que for passado explicitamente continua valendo.
     defaults = dict(PROFILES[profile])
     if "cores" in defaults:
-        defaults["cores"] = [c for c in defaults["cores"] if c <= ncores]
+        defaults["cores"] = [c for c in defaults["cores"] if c <= ncores and c >= pre.nodes]
     ap.set_defaults(**defaults)
     args = ap.parse_args()
     args.profile = profile
+    if args.mpi_launch is None:
+        args.mpi_launch = ("mpirun -np {procs} --map-by ppr:{ppn}:node:PE={threads} --bind-to core"
+                           if args.nodes > 1 else
+                           "mpirun -np {procs} --map-by slot:PE={threads} --bind-to core")
     if args.gpu_seq_gens is None:
         args.gpu_seq_gens = list(args.gpu_gens)
     if args.runs < 1 or args.warmup < 0:
         ap.error("--runs >= 1 e --warmup >= 0")
     if args.cores and any(c < 1 for c in args.cores):
         ap.error("--cores espera inteiros >= 1")
+    if args.cores and args.nodes > 1 and any(c % args.nodes for c in args.cores):
+        ap.error(f"com --nodes {args.nodes}, cada contagem de --cores precisa ser múltipla de "
+                 f"{args.nodes}")
     if args.cores and max(args.cores) > ncores:
         print(f"AVISO: --cores passa de {ncores} núcleos físicos disponíveis: "
               "haverá oversubscription e os tempos não servem para escalabilidade",
@@ -506,6 +534,7 @@ def parse_args(ncores):
 def main():
     ncores, cpus = physical_cores()
     args = parse_args(ncores)
+    per_node, ncores = ncores, ncores * args.nodes
     jobs = plan(args, ncores)
     if args.dry_run:
         for suite, version, w, h, gens, procs, threads, halo in jobs:
@@ -540,14 +569,17 @@ def main():
         return 2
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    outdir = args.outdir or RESULTS / f"{stamp}_{platform.node()}_{args.profile}"
+    nos = f"_{args.nodes}nos" if args.nodes > 1 else ""
+    outdir = args.outdir or RESULTS / f"{stamp}_{platform.node()}_{args.profile}{nos}"
     outdir.mkdir(parents=True, exist_ok=True)
     args.ref_cache.parent.mkdir(parents=True, exist_ok=True)
 
     runner = Runner(args, runner_bins, outdir)
     runner.say(f"perfil {args.profile}: {len(jobs)} configurações x ({args.warmup} aquecimento + "
                f"{args.runs} medidas);"
-               f" {ncores} núcleos físicos; saída em {outdir}")
+               f" {ncores} núcleos físicos"
+               + (f" ({args.nodes} nós x {per_node})" if args.nodes > 1 else "")
+               + f"; saída em {outdir}")
 
     inputs = {}
     for _, _, w, h, *_ in jobs:

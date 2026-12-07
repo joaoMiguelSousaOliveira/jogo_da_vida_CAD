@@ -10,7 +10,8 @@
 #   [4] rodada só com CPU: figuras de GPU puladas com aviso, sem erro
 #   [5] pasta sem raw.csv: erro de uso
 #   [6] --antes (OpenMP-GPU antes × depois) e --cpu (CPU × GPU): figuras e contas
-#   [7] baseline anômalo (sequencial lenta e instável num N): faixa no gráfico e aviso
+#   [7] --um-no (1 nó × 2 nós, base comum) e rodada com nodes = 2
+#   [8] baseline anômalo (sequencial lenta e instável num N): faixa no gráfico e aviso
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PY="${PLOT_PY:-python3}"
@@ -171,7 +172,51 @@ fi
 rc=$?
 if [ $rc -eq 2 ]; then ok "--antes com pasta inexistente: erro de uso"; else bad "--antes inexistente (código $rc)"; fi
 
-echo "[7] Baseline anômalo"
+echo "[7] Dois nós (--um-no) e rodada com --nodes 2"
+# rodada de 2 nós: só P par, sequencial num nó mais rápido (500 ms), 2x2 overlap em 125 ms
+mkrun "$TMP/dois" strong weak
+"$PY" - "$TMP/dois" <<'PY'
+import csv, json, sys
+d = sys.argv[1]; p = d + "/raw.csv"; rows = list(csv.DictReader(open(p)))
+out = []
+for r in rows:
+    if r["version"] == "mpi_omp" and int(r["procs"]) % 2:
+        continue
+    if r["suite"] == "strong" and r["version"] == "seq":
+        r["compute_ms"] = str(float(r["compute_ms"]) / 2)
+    if (r["suite"], r["procs"], r["threads"], r["halo"]) == ("strong", "2", "2", "overlap"):
+        r["compute_ms"] = str(float(r["compute_ms"]) / 2)
+    out.append(r)
+w = csv.DictWriter(open(p, "w", newline=""), rows[0].keys()); w.writeheader(); w.writerows(out)
+m = json.load(open(d + "/meta.json")); m["nodes"] = 2; m["physical_cores_allowed"] = 8
+json.dump(m, open(d + "/meta.json", "w"))
+PY
+if "$PY" "$PLOT" "$TMP/dois" --um-no "$TMP/full" > "$TMP/nos.log" 2>&1 \
+   && [ -s "$TMP/dois/figuras/strong_nos.png" ]; then
+    ok "strong_nos gerada"
+else
+    cat "$TMP/nos.log"; bad "strong_nos gerada"
+fi
+T3="$TMP/dois/figuras/tabelas.md"
+# base comum = sequencial de 1 nó (1000 ms): 1 nó 1x4 200 ms (5,00); 2 nós 2x2 125 ms (8,00); 1,60
+if grep -qF '| 4 | 1×4 overlap | 200,0 | 5,00 | 2×2 overlap | 125,0 | 8,00 | 1,60 |' "$T3"; then
+    ok "strong_nos: speedup das duas sobre a sequencial de 1 nó; T(1 nó)/T(2 nós) = 1,60"
+else
+    bad "strong_nos: $(grep -F '| 4 |' "$T3" | tr '\n' ' ')"
+fi
+if grep -qF 'T(1) = sequencial' "$T3"; then
+    ok "weak em 2 nós: sem 1x1, a base é a sequencial"
+else
+    bad "weak em 2 nós: base"
+fi
+"$PY" "$PLOT" "$TMP/full" --um-no "$TMP/full" > "$TMP/mesmo.log" 2>&1
+if grep -q 'strong_nos pulada' "$TMP/mesmo.log" && [ ! -e "$TMP/full/figuras/strong_nos.png" ]; then
+    ok "--um-no com o mesmo número de nós: aviso, sem figura"
+else
+    bad "--um-no com o mesmo número de nós"
+fi
+
+echo "[8] Baseline anômalo"
 "$PY" - "$TMP/anom" <<'PY'
 import csv, json, sys
 from pathlib import Path

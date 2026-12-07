@@ -26,6 +26,8 @@ Grava em DIR/figuras/ (ou -o):
   gpu_transferencia   fração do tempo em h2d / cálculo / d2h, por N e gerações
   gpu_omp_antes_depois  (--antes) speedup do OpenMP-GPU em duas rodadas de GPU, com a CUDA
                       basic de referência: o efeito de uma mudança no OpenMP-GPU
+  strong_nos          (--um-no) melhor speedup por número de núcleos: rodada de 1 nó × a de
+                      vários nós (--nodes no run_experiments)
   cpu_x_gpu           (--cpu) vazão no mesmo problema: sequencial, MPI + OpenMP com o maior
                       número de núcleos (da rodada de CPU) e as versões de GPU
   tabelas.md          tabelas em Markdown das mesmas grandezas, prontas para os slides
@@ -148,6 +150,20 @@ class Run:
                 out.append(d)
         return out
 
+    @property
+    def nodes(self):
+        return int(self.meta.get("nodes") or 1)
+
+    def style(self, name):
+        """Estilo da série; com vários nós, a série "OpenMP puro" é 1 rank por nó."""
+        st = dict(STYLE[name])
+        if name == "omp" and self.nodes > 1:
+            st["label"] = f"1 rank por nó ({self.nodes}×c/{self.nodes})"
+        return st
+
+    def short(self, name):
+        return "por nó" if name == "omp" and self.nodes > 1 else SHORT[name]
+
     def one(self, suite, version, **kw):
         r = self.rows(suite, version, **kw)
         return r[0] if len(r) == 1 else None
@@ -157,8 +173,9 @@ class Run:
         # dirty None (job sem git): o tabelas.md registra; no rodapé dos slides, sem marca
         commit = (m.get("commit") or "?")[:7] + ("+mudanças" if m.get("dirty") else "")
         gpu = (m.get("gpu") or "").split(",")[0]
+        nodes = f" em {self.nodes} nós" if self.nodes > 1 else ""
         bits = [self.dir.name, f"commit {commit}", m.get("cpu", "?"),
-                f"{m.get('physical_cores_allowed', '?')} núcleos"]
+                f"{m.get('physical_cores_allowed', '?')} núcleos{nodes}"]
         return "Fonte: " + " · ".join(bits + ([gpu] if gpu else []))
 
 
@@ -258,7 +275,8 @@ def cores_axis(ax, cores):
 
 
 def split_series(run, suite, n=None, **kw):
-    """MPI puro (c×1) e OpenMP puro (1×c), com o 1×1 nos dois."""
+    """MPI puro (c×1) e OpenMP puro (1×c), com o 1×1 nos dois. Com K nós, a 2ª série é
+    1 rank por nó (K×c/K): o máximo de OpenMP possível."""
     sel = dict(kw)
     if n is not None:
         sel.update(w=n, h=n)
@@ -266,7 +284,7 @@ def split_series(run, suite, n=None, **kw):
             if r["halo"] in ("overlap", "")]
     halo1 = {r["halo"] for r in rows}
     mpi = sorted((r for r in rows if r["threads"] == 1), key=lambda r: r["procs"])
-    omp = sorted((r for r in rows if r["procs"] == 1), key=lambda r: r["threads"])
+    omp = sorted((r for r in rows if r["procs"] == run.nodes), key=lambda r: r["threads"])
     return {"mpi": mpi, "omp": omp}, halo1
 
 
@@ -289,13 +307,13 @@ def fig_strong(run, outdir, fmts, tables):
                 if kind == "tempo":
                     y = [r["compute_ms"] / 1e3 for r in rows]
                     e = [r["compute_ms_sd"] / 1e3 for r in rows]
-                    ax.errorbar(c, y, yerr=e, capsize=3, **STYLE[name])
+                    ax.errorbar(c, y, yerr=e, capsize=3, **run.style(name))
                 else:
                     s = [seq["compute_ms"] / r["compute_ms"] for r in rows]
                     y = s if kind == "speedup" else [v / ci for v, ci in zip(s, c)]
-                    ax.plot(c, y, **STYLE[name])
+                    ax.plot(c, y, **run.style(name))
                     txt = f1(y[-1]) if kind == "speedup" else br(y[-1])
-                    label_end(ax, c[-1], y[-1], f"{SHORT[name]} {txt}", STYLE[name]["color"])
+                    label_end(ax, c[-1], y[-1], f"{run.short(name)} {txt}", STYLE[name]["color"])
             ax.margins(x=0.16)
             cs = sorted(all_cores)
             cmax = cs[-1]
@@ -444,9 +462,11 @@ def fig_halo(run, outdir, fmts, tables):
 
 
 def fig_weak(run, outdir, fmts, tables):
-    base = run.one("weak", "mpi_omp", procs=1, threads=1)
+    # T(1) = MPI 1x1; com vários nós não há 1x1 (P >= nós): usa a sequencial
+    base = (run.one("weak", "mpi_omp", procs=1, threads=1) or run.one("weak", "seq"))
     if not base:
         return []
+    base_name = "MPI 1×1" if base["version"] == "mpi_omp" else "sequencial"
     series, _ = split_series(run, "weak")
     fig, (ax,) = new_fig(1, width=9, height=4.8)
     cores = set()
@@ -454,18 +474,19 @@ def fig_weak(run, outdir, fmts, tables):
         c = [r["procs"] * r["threads"] for r in rows]
         cores.update(c)
         y = [base["compute_ms"] / r["compute_ms"] for r in rows]
-        ax.plot(c, y, **STYLE[name])
-        label_end(ax, c[-1], y[-1], f"{SHORT[name]} {br(y[-1])}", STYLE[name]["color"])
+        ax.plot(c, y, **run.style(name))
+        label_end(ax, c[-1], y[-1], f"{run.short(name)} {br(y[-1])}", STYLE[name]["color"])
     ax.margins(x=0.14)
     ax.axhline(1.0, color=AXIS, lw=1.2, label="ideal")
     ax.set_ylim(0, 1.25)
-    ax.set_ylabel("eficiência fraca  T(1) / T(c)")
+    ax.set_ylabel(f"eficiência fraca  T(1) / T(c)\nT(1) = {base_name}")
     cores_axis(ax, sorted(cores))
     made = [finish(fig, run, outdir, "weak_eficiencia", fmts,
                    f"Escalabilidade fraca: {base['w']} colunas × {base['h']} linhas por núcleo, "
                    f"{base['gens']} gerações", ax)]
     seq = run.one("weak", "seq")
-    lines = [f"### Escalabilidade fraca ({base['w']} colunas, {base['h']} linhas por núcleo)", "",
+    lines = [f"### Escalabilidade fraca ({base['w']} colunas, {base['h']} linhas por núcleo; "
+             f"T(1) = {base_name})", "",
              "| P × T | grade | compute (ms) | desvio (ms) | eficiência fraca | comm (ms) |",
              "| --- | --- | ---: | ---: | ---: | ---: |"]
     if seq:
@@ -775,6 +796,85 @@ def fig_cpu_gpu(run, cpu, outdir, fmts, tables):
     return made
 
 
+def best_by_cores(run, n):
+    """{núcleos: linha com o menor compute_ms} da suíte strong em N (qualquer divisão e halo)."""
+    best = {}
+    for r in run.rows("strong", "mpi_omp", w=n, h=n):
+        c = r["procs"] * r["threads"]
+        if c not in best or r["compute_ms"] < best[c]["compute_ms"]:
+            best[c] = r
+    return best
+
+
+def fig_nodes(run, one, outdir, fmts, tables):
+    """Melhor divisão por número de núcleos: rodada de 1 nó × esta (K nós).
+
+    Base comum: a sequencial da rodada de 1 nó. Cada rodada pode cair em nós de velocidade
+    diferente (no NPAD a sequencial variou 17% entre nós da amd-512); dividir cada uma pela
+    sua própria sequencial misturaria essa diferença com o efeito de usar mais nós."""
+    sizes = sorted({r["w"] for r in run.rows("strong", "seq")}
+                   & {r["w"] for r in one.rows("strong", "seq")})
+    if not sizes or run.nodes == one.nodes:
+        print("aviso: --um-no sem N em comum na suíte strong, ou com o mesmo número de nós; "
+              "strong_nos pulada", file=sys.stderr)
+        return []
+    from matplotlib.ticker import NullLocator
+    k = run.nodes
+    fig, axes = new_fig(len(sizes), width=4.8)
+    lines = [f"### Melhor divisão por número de núcleos: {one.nodes} nó × {k} nós", "",
+             f"{one.nodes} nó: `{one.dir.name}`. {k} nós: `{run.dir.name}`. Speedup das duas "
+             f"sobre a **mesma** base, a sequencial da rodada de {one.nodes} nó; a última coluna "
+             f"compara tempos (> 1: {k} nós mais rápido).", ""]
+    allc = set()
+    for ax, n in zip(axes, sizes):
+        s1, sk = one.one("strong", "seq", w=n, h=n), run.one("strong", "seq", w=n, h=n)
+        base = s1["compute_ms"]
+        b1, bk = best_by_cores(one, n), best_by_cores(run, n)
+        for b, lab, color, marker in ((b1, f"{one.nodes} nó", SLOT[0], "o"),
+                                      (bk, f"{k} nós", SLOT[1], "s")):
+            cs = sorted(b)
+            y = [base / b[c]["compute_ms"] for c in cs]
+            allc.update(cs)
+            ax.plot(cs, y, color=color, marker=marker, label=lab)
+            label_end(ax, cs[-1], y[-1], f"{lab} {f1(y[-1])}", color)
+        cs = sorted(allc)
+        ax.plot(cs, cs, color=AXIS, lw=1.2, label="ideal")
+        cores_axis(ax, cs)
+        ax.set_yscale("log", base=2)
+        ax.yaxis.set_minor_locator(NullLocator())
+        ax.set_yticks(cs, [str(c) for c in cs])
+        ax.set_ylim(0.8, max(cs) * 1.3)
+        ax.margins(x=0.16)
+        ax.set_title(f"N = {n}²", color=INK2, fontsize=13)
+        lines += [f"N = {n}²: sequencial {f1(base)} ms ({one.nodes} nó) e {f1(sk['compute_ms'])} ms "
+                  f"(nó da rodada de {k} nós).", "",
+                  f"| núcleos | {one.nodes} nó: melhor | ms | speedup | {k} nós: melhor | ms "
+                  f"| speedup | T({one.nodes} nó) / T({k} nós) |",
+                  "| ---: | --- | ---: | ---: | --- | ---: | ---: | ---: |"]
+        for c in sorted(set(b1) | set(bk)):
+            def cell(b):
+                if c not in b:
+                    return "—", "—", "—", None
+                r = b[c]
+                return (f"{r['procs']}×{r['threads']} {r['halo']}".strip(), f1(r["compute_ms"]),
+                        br(base / r["compute_ms"]), r["compute_ms"])
+            d1, t1, v1, x1 = cell(b1)
+            dk, tk, vk, xk = cell(bk)
+            ratio = br(x1 / xk) if x1 and xk else "—"
+            lines.append(f"| {c} | {d1} | {t1} | {v1} | {dk} | {tk} | {vk} | {ratio} |")
+        lines.append("")
+    axes[0].set_ylabel(f"speedup sobre a sequencial ({one.nodes} nó)")
+    for ax in axes[1:]:
+        ax.set_ylabel("")
+    src = (f"Fontes: {one.nodes} nó {one.dir.name} · {k} nós {run.dir.name} · "
+           f"{run.meta.get('cpu', '?')}")
+    made = [finish(fig, run, outdir, "strong_nos", fmts,
+                   f"Escalabilidade forte: melhor divisão P×T, {one.nodes} nó × {k} nós",
+                   axes[0], source=src)]
+    tables.append("\n".join(lines).rstrip())
+    return made
+
+
 def br(x):
     """Número com vírgula decimal (slides em português)."""
     return f"{x:.2f}".replace(".", ",")
@@ -810,6 +910,9 @@ def main():
                          "depois de uma mudança; RUNDIR é o depois)")
     ap.add_argument("--rotulos", nargs=2, default=["antes", "depois"], metavar=("ANTES", "DEPOIS"),
                     help="nomes das duas rodadas na legenda do gpu_omp_antes_depois")
+    ap.add_argument("--um-no", type=Path, metavar="RODADA",
+                    help="rodada de CPU com outro número de nós (ex.: 1): gera strong_nos, o melhor "
+                         "speedup por número de núcleos nas duas")
     ap.add_argument("--cpu", type=Path, metavar="RODADA",
                     help="rodada com a suíte strong: gera cpu_x_gpu (vazão da CPU com o maior "
                          "número de núcleos contra a GPU, nos N em comum)")
@@ -832,16 +935,18 @@ def main():
     made += fig_halo(run, outdir, args.format, tables)
     made += fig_weak(run, outdir, args.format, tables)
     made += fig_gpu(run, outdir, args.format, tables, args.transfer_version)
-    for opt in ("antes", "cpu"):
+    for opt in ("antes", "cpu", "um_no"):
         other = getattr(args, opt)
         if other and not (other / "raw.csv").exists():
-            print(f"--{opt}: {other}/raw.csv não existe", file=sys.stderr)
+            print(f"--{opt.replace('_', '-')}: {other}/raw.csv não existe", file=sys.stderr)
             return 2
     if args.antes:
         made += fig_omp_before_after(run, Run(args.antes), outdir, args.format, tables,
                                      args.rotulos)
     if args.cpu:
         made += fig_cpu_gpu(run, Run(args.cpu), outdir, args.format, tables)
+    if args.um_no:
+        made += fig_nodes(run, Run(args.um_no), outdir, args.format, tables)
 
     m = run.meta
     head = [f"# Resultados — {rundir.name}", "",

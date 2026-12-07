@@ -363,8 +363,9 @@ Atualizado com as rodadas do NPAD de 07/12 (seção 11).
 
 | Item | Situação depois do NPAD | Como confirmar ou avançar |
 |---|---|---|
+| Rede entre nós (MPI em 2 nós) | **Medido** (11.9): com o mesmo total de núcleos, 2 nós ficam a ±10% de 1 nó; 256 núcleos dão 123× em 16384² | Mais nós (4) e grades maiores, se houver tempo |
 | `tiled` perde para `basic` na CUDA por causa do L1 | Resultado **confirmado** na A100 (1,4×); a causa segue hipótese | Nsight Compute num job de GPU do NPAD: `l1tex__t_sector_hit_rate.pct` e paradas em barreira, nas duas variantes |
-| CPU satura por banda de memória | **Reforçada**: 16384² para em ~2× de 2 a 16 núcleos; 4096² escala até 8 (11.1) | STREAM com 8 núcleos num chiplet × 8 núcleos espalhados |
+| CPU satura por banda de memória | **Reforçada duas vezes**: 16384² para em ~2× de 2 a 16 núcleos (11.1); com 2 nós e o mesmo total, ~4× (11.9): o limite é por nó | STREAM com 8 núcleos num chiplet × 8 núcleos espalhados |
 | Efeito de cache com 128 núcleos (512 MiB de L3) | **Nova hipótese** para os 75× em 16384² | Mesmo teste de banda; comparar 16384² com uma grade que não caiba na L3 somada (32768²) |
 | Patamar da escalabilidade fraca a partir de 16 núcleos | **Nova hipótese** (banda por chiplet, NUMA) | Mapear ranks por chiplet e por soquete; medir com `numactl` |
 | 1×128 em 4096² cai para 21,8 (MPI puro: 55,7) | **Nova hipótese** (NUMA: memória de um processo num soquete só) | Repetir com `numactl --interleave=all` ou com 2×64 |
@@ -372,7 +373,8 @@ Atualizado com as rodadas do NPAD de 07/12 (seção 11).
 | Custo fixo de ~1 ms/geração do OpenMP-GPU | **Resolvido**: é do runtime do gcc; no `nvc` não existe | — |
 | Mapeamento do OpenMP-GPU | **Resolvido**: uma diretiva por compilador (11.6, PR #16) | — |
 | Sequencial mais lenta em 8192² | **Confirmada** no NPAD (4% a 23%, desvio alto); causa em aberto (11.5) | `perf stat` (falhas de página, dTLB); 8000² e 8256²; THP `never` × `always` |
-| Ganho do overlap no MPI | **Sem efeito** também com 128 núcleos num nó | Rodar com ranks em **nós diferentes** (não feito) |
+| Ganho do overlap no MPI | **Depende do regime** (11.9): nulo em 1 nó; com 2 nós, +12% (mediana) em 4096², e até 30% **pior** em 16384² com 128 a 256 ranks | Por que piora: medir o `Waitall` à parte, testar `MPI_Test` durante o cálculo do interior |
+| Velocidade diferente entre nós iguais | **Nova** (11.9): sequencial 17% mais rápida no r2n00 que no r2n53 | Rodar a sequencial em vários nós da `amd-512` no mesmo job; ver frequência (`turbostat`) |
 | Kernel CUDA não usa a banda da A100 | **Nova hipótese** (~0,3 de ~2 TB/s) | Nsight Compute: vazão de memória e instruções por célula |
 | Módulos, filas e compiladores do NPAD | **Resolvido** (README, seção NPAD; 11.8) | — |
 
@@ -394,13 +396,14 @@ Atualizado com as rodadas do NPAD de 07/12 (seção 11).
 6. **"Otimização de livro nem sempre ganha."** A `tiled` da CUDA perde para a `basic`; uma
    "melhoria" sugerida no MPI piorou 20%. Por isso medimos toda mudança.
 7. **"Comunicação e sincronização aparecem com P."** `comm_ms` chega a ~17-19% do tempo com 6
-   processos numa máquina; com vários nós, o efeito deve crescer — e é aí que a sobreposição
-   pode ajudar.
+   processos numa máquina. Em 2 nós pela InfiniBand, a rede custou pouco: ±10% contra 1 nó com o
+   mesmo total de núcleos (11.9).
 8. **"Escalabilidade depende do hardware, não só do código."** No EPYC, 16384² para em ~2× até 16
    núcleos (banda de memória por chiplet) e chega a 75× com 128 (o problema passa a caber nos 512
    MiB de L3 somados). Mesmo código, curvas bem diferentes por tamanho.
 9. **"Num nó, só o total de núcleos importa."** MPI puro, OpenMP puro e híbrido dão o mesmo speedup
-   com o mesmo P×T (mapa de calor). A divisão híbrida faria diferença com vários nós.
+   com o mesmo P×T (mapa de calor). Com 2 nós, a divisão passa a importar (até 1,7× entre a
+   pior e a melhor), e o meio-termo híbrido (64 ranks por nó × 2 threads) é o melhor (11.9).
 10. **"Comunicação alta pode ser espera."** O `comm_ms` chegou a 49% sem mudar o tempo total: é
     sincronização com ranks mais lentos, não custo de transferência.
 11. **"Portabilidade de código não é portabilidade de desempenho."** A mesma diretiva OpenMP foi a
@@ -411,6 +414,12 @@ Atualizado com as rodadas do NPAD de 07/12 (seção 11).
 13. **"Um nó de CPU grande pode ganhar de uma GPU com um kernel simples."** 128 núcleos fizeram o
     16384² ~2,8× mais rápido que o nosso CUDA na A100, que usa só ~15% da banda da placa. Bom ponto
     para debater custo, energia e o quanto cada versão foi otimizada.
+14. **"Um segundo nó traz mais memória, não só mais núcleos."** Com 2 nós, o 16384² ficou até 2,2×
+    mais rápido com o **mesmo** número de núcleos, e 256 núcleos chegaram a 123×. É a melhor prova
+    de que o patamar é banda de memória por nó (`strong_nos`).
+15. **"Sobrepor comunicação e cálculo ajuda quando há rede e pouco cálculo."** O overlap não muda
+    nada num nó; em 2 nós, ganha 12% (mediana) em 4096² e chega a perder 30% em 16384² com muitos
+    ranks. Técnica certa depende do regime.
 
 ---
 
@@ -424,9 +433,13 @@ da sequencial em **todas** as execuções):
 | CPU (strong + weak), 146 configurações, 26 min | `amd-512`: 2 × AMD EPYC 7713 (128 núcleos físicos, 8 chiplets de 8 núcleos por soquete, 32 MiB de L3 por chiplet, 512 MiB de L3 no total), nó exclusivo | `20261207-172739_r2n53.npad.internal_slides` |
 | GPU, 48 configurações, 9,5 min (OpenMP-GPU **antes** da correção para o `nvc`) | `gpu-4-a100`: NVIDIA A100-SXM4 80 GB, nó compartilhado | `20261207-172742_gpunode2.npad.internal_slides` |
 | GPU, 48 configurações, 7 min (OpenMP-GPU **corrigido**; é a rodada dos slides) | idem | `20261207-180452_gpunode2.npad.internal_slides` |
+| CPU em **2 nós** (strong + weak), 162 configurações, 30 min | 2 nós `amd-512` exclusivos (r2n00 e r2n01), ligados por InfiniBand; ranks divididos igualmente entre os nós | `20261207-183835_r2n00.npad.internal_slides_2nos` |
+
+As figuras e tabelas dessas rodadas estão em [`figuras_slides/`](figuras_slides/), com um
+índice de qual usar em cada slide.
 
 Binding conferido no log do job (`--report-bindings`): cada rank em núcleos próprios; com 2×64,
-um rank por soquete.
+um rank por soquete. Na rodada de 2 nós, o log também mostra quantos ranks ficaram em cada nó.
 
 ### 11.1 Escalabilidade forte (CPU)
 
@@ -460,7 +473,7 @@ Melhor divisão P×T para cada número de núcleos; speedup sobre a sequencial (
 - **Para os slides:** speedup e eficiência não são uma propriedade só do código; dependem de
   quanto do problema cabe em cache e de quanta banda cada núcleo tem.
 
-### 11.2 MPI × OpenMP: só o total de núcleos importa
+### 11.2 MPI × OpenMP: num nó, só o total de núcleos importa
 
 No mapa de calor P × T (`strong_heatmap.png`, 16384²), cada diagonal (mesmo P×T) tem praticamente
 o mesmo speedup: com 128 núcleos, 128×1 = 59,7; 64×2 = 68,6; 32×4 = 74,3; 16×8 = 74,7; 8×16 =
@@ -633,18 +646,124 @@ sequencial (11.5).
 | QOS preemptível | `raw.csv` gravado a cada execução: o que já rodou fica |
 | Sem matplotlib no NPAD | Gráficos feitos na máquina local, depois de copiar a rodada |
 
-### 11.9 Local × NPAD: o que se confirmou, o que mudou, o que é novo
+### 11.9 Dois nós (MPI entre máquinas)
+
+A rodada de 2 nós usa as mesmas grades da rodada de 1 nó, de 2 a 256 núcleos. **Toda** configuração
+usa os dois nós: P é par, e cada nó recebe P/2 ranks (`--map-by ppr:{P/2}:node:PE={T}`). Assim, cada
+medição troca halos pela InfiniBand. O log do job confirma a divisão (128+128, 16+16 e 1+1
+ranks). Todas as 162 configurações bateram o checksum da sequencial.
+
+**Cuidado ao comparar as rodadas: os nós não são iguais.** A sequencial levou 3582 ms em 16384² no
+r2n00 e 4296 ms no r2n53, o nó da rodada de 1 nó: 17% de diferença no mesmo hardware nominal. Se cada
+rodada for dividida pela própria sequencial, essa diferença se mistura com o efeito de usar mais
+nós. Por isso a figura `strong_nos` (opção `--um-no`) compara **tempos**, ou speedups sobre uma base
+só: a sequencial da rodada de 1 nó.
+
+**Escalabilidade forte, melhor divisão P×T em cada número de núcleos.** A tabela mostra a razão
+T(1 nó) / T(2 nós); acima de 1, os 2 nós são mais rápidos:
+
+| Núcleos | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096²: T(1 nó) / T(2 nós) | 1,02 | 1,04 | 1,07 | 1,10 | 1,18 | 1,01 | 0,90 | — |
+| 16384²: T(1 nó) / T(2 nós) | 1,04 | **1,86** | **2,19** | **1,76** | 1,00 | 0,99 | 0,95 | — |
+| 4096²: speedup (base 1 nó) | 2,1 | 4,2 | 8,3 | 15,0 | 21,0 | 42,3 | 53,6 | **63,5** |
+| 16384²: speedup (base 1 nó) | 2,0 | 3,9 | 4,5 | 4,1 | 5,3 | 14,4 | 70,9 | **123,4** |
+
+1. **Com o mesmo número de núcleos, a rede custa pouco.** Em quase todas as contagens, 2 nós ficam
+   a menos de 10% de 1 nó. A maior perda é de 10%, com 128 núcleos em 4096², onde cada rank calcula
+   pouco e a troca pela rede pesa mais.
+2. **O patamar de 16384² é por nó: é a evidência mais forte da hipótese de banda de memória.** Com 1
+   nó, o 16384² fica em ~2× de 2 a 16 núcleos. Com 2 nós e o mesmo total de núcleos, fica em ~4×:
+   1,8 a 2,2 vezes mais rápido. O código e a divisão são os mesmos; a diferença é que cada nó traz a
+   própria ligação com a memória. Com o binding em sequência, os primeiros núcleos de cada nó caem
+   no mesmo chiplet, então 2 nós dobram os chiplets (e a banda) em uso. Se o limite fosse do
+   algoritmo ou da comunicação, um segundo nó não ajudaria.
+3. **Com 256 núcleos, o 16384² chega a 123× sobre a sequencial do nó de 1 nó** (35 ms contra 57,5
+   ms com 128 núcleos num nó, 1,65× mais rápido). Ainda escala, porque cada rank segue com trabalho
+   suficiente e a grade se espalha por 1 GiB de L3 somada. O 4096² quase não ganha (4,4 ms contra
+   4,7 ms): a grade é pequena demais para 256 núcleos.
+4. A partir de 32 núcleos, a curva dos 2 nós coincide com a de 1 nó: os dois passam a usar todos os
+   chiplets disponíveis em proporção.
+
+**Overlap × sendrecv: com rede, o overlap passa a valer a pena, mas não sempre.**
+
+| | 1 nó | 2 nós |
+|---|---|---|
+| 4096²: mediana de T(sendrecv) / T(overlap) | 1,01 (iguais) | **1,12** (overlap 12% mais rápido) |
+| 4096²: divisões em que o overlap ganha por mais de 5% | 6 de 28 | **26 de 36** (até 1,64× em 16×16) |
+| 16384²: divisões em que o overlap ganha / perde por mais de 5% | 0 / 1 | 2 / 7 (perde ~30% em 256×1 e 128×2) |
+
+- **Em 4096²**, cada rank calcula pouco, e a troca pela InfiniBand é uma fração maior do tempo.
+  Calcular o interior enquanto as bordas viajam esconde essa troca. É o caso que motivou o overlap,
+  e ele só apareceu com mais de um nó.
+- **Em 16384² com muitos ranks**, o overlap perde até ~30%. Hipótese: a sobreposição exige uma
+  passada separada nas bordas (o interior e as duas linhas de borda em laços diferentes). Com
+  blocos de 64 a 128 linhas por rank, esse custo extra de cache supera a troca escondida. Outra
+  possibilidade: o UCX só avança a comunicação dentro das chamadas MPI, e não há chamada durante
+  o cálculo do interior. Conferir com `MPI_Test` no meio do cálculo, ou medindo à parte o tempo do
+  `Waitall`.
+- **Conclusão para os slides:** a técnica certa depende do regime. O overlap ajuda quando a
+  comunicação pela rede é uma parte relevante do tempo (problema pequeno por rank). Quando o
+  cálculo domina, o overlap não ajuda e pode atrapalhar.
+
+**MPI × OpenMP entre nós: a divisão importa mais.** No mesmo total de núcleos, a pior divisão
+custa mais que em 1 nó:
+- **Diferença entre a pior e a melhor divisão:**
+
+  | Grade | 1 nó, 128 núcleos | 2 nós, 256 núcleos |
+  |---|---:|---:|
+  | 16384² | 1,25× | 1,41× |
+  | 4096² | 2,72× (ver a nota) | 1,70× |
+
+  Nota: em 1 nó, o pior caso do 4096² é o 1×128, explicado à parte (NUMA, hipótese).
+- **Melhor divisão com 256 núcleos:** 128×2, ou seja, 64 ranks por nó com 2 threads.
+- **Piores divisões com 256 núcleos:**
+  - MPI puro, com 256 ranks: mais mensagens e o overlap pior;
+  - 4×64: 2 ranks por nó, com 64 threads cada um atravessando os dois soquetes.
+- **Leitura:** entre nós, o meio-termo híbrido ganha, como a teoria prevê. Mas o ganho sobre o
+  MPI puro é moderado nesta grade, e a divisão errada custa até 1,7×.
+
+**Escalabilidade fraca em 2 nós.** Grade de 8192 × 2048 linhas por núcleo; T(1) = sequencial,
+porque não existe 1×1 com 2 nós:
+
+| Núcleos (total) | 2 | 4 | 8 | 16 | 32 a 256 |
+|---|---:|---:|---:|---:|---:|
+| compute em 2 nós (ms) | 274 | 283 | 437 a 448 | ~1060 | ~1910 a 1950 |
+| compute em 1 nó com o mesmo total (ms) | 282 | 433 | 1018 | ~1900 | ~1900 a 1930 |
+
+- **Com c núcleos em 2 nós, o tempo é o de c/2 núcleos em 1 nó:** 4 núcleos em 2 nós ≈ 2 núcleos
+  em 1 nó, 8 ≈ 4, 16 ≈ 8. O que cresce com os núcleos é a disputa **dentro de cada nó** (banda de
+  memória), não a comunicação. É o mesmo efeito do item 2 da escalabilidade forte, agora na
+  fraca.
+- **De 32 até 256 núcleos o tempo fica constante** (~1,9 s). Dobrar os núcleos e a grade de 128
+  para 256 mudou o tempo em menos de 2%. A escalabilidade fraca **entre** nós é praticamente
+  perfeita; a perda toda acontece dentro do nó.
+- O `comm_ms` do MPI puro continua alto (até 824 ms com 256×1, contra ~27 ms no híbrido 2×128),
+  sem mudar o tempo total. Continua sendo espera (11.3), agora também entre nós.
+- Ponto a conferir: com 1 rank por nó (2×1), o `comm_ms` do 16384² foi de 340 ms, contra 11 ms com
+  2×1 num nó. Para 100 trocas de duas linhas de 16 KiB, é tempo demais para ser transferência pela
+  InfiniBand. A hipótese mais provável é espera pelo nó mais lento: os nós diferem até 17% em
+  velocidade, como mostra a sequencial.
+
+**Figuras** (pasta da rodada de 2 nós):
+- `strong_nos`, comparação com a rodada de 1 nó; gerada com
+  `make plots PLOT_RUN=<rodada de 2 nós> PLOT_ARGS="--um-no <rodada de 1 nó>"`;
+- `strong_speedup` e `strong_heatmap` (todas as divisões P×T);
+- `halo_comm`;
+- `weak_eficiencia`, em que a série "OpenMP puro" vira "1 rank por nó".
+
+### 11.10 Local × NPAD: o que se confirmou, o que mudou, o que é novo
 
 | Tema | Máquina local (6 núcleos, RTX 2060 SUPER) | NPAD (128 núcleos, A100) | Relação |
 |---|---|---|---|
 | Sequencial (vazão) | 6,6 a 8,2 bilhões de células/s | 5,7 a 6,3 | Um núcleo do Ryzen é mais rápido (clock maior). Por isso os speedups são sempre sobre a sequencial **da mesma máquina** |
 | Anomalia em 8192² | ~30% mais lenta, desvio alto | 4% a 23% mais lenta, desvio alto | **Confirmada**: não é da máquina; causa em aberto (11.5) |
-| CPU satura por banda de memória | ~1,75× com 6 núcleos em 4096² | 16384² para em ~2× de 2 a 16 núcleos; 4096² (cabe na L3 de um chiplet) escala até 8 | **Reforçada** e explicada melhor pela topologia em chiplets; falta STREAM |
+| CPU satura por banda de memória | ~1,75× com 6 núcleos em 4096² | 16384² para em ~2× de 2 a 16 núcleos num nó e em ~4× com 2 nós; 4096² (cabe na L3 de um chiplet) escala até 8 | **Reforçada**: o patamar é por nó (11.9); falta STREAM |
 | Efeito de cache em escala | não aparece (16 MB de L3) | 16384² vai a 75× com 128 núcleos (512 MiB de L3) | **Novo** |
 | MPI × OpenMP com o mesmo P×T | resultados próximos | iguais em quase todas as divisões até 128 | **Confirmado**; exceção nova: 1×128 em 4096² (NUMA, hipótese) |
-| Overlap × sendrecv | dentro do ruído | iguais nas 28 divisões | **Confirmado** para 1 nó; vários nós não testados |
+| Overlap × sendrecv | dentro do ruído | 1 nó: iguais nas 28 divisões. 2 nós: overlap 12% mais rápido (mediana) em 4096²; até 30% mais lento em 16384² com 128 a 256 ranks | **Novo**: o overlap só aparece com rede e pouco cálculo por rank (11.9) |
 | `comm_ms` | 17 a 19% com P = 6 | até 49%, mas sem mudar o tempo total | **Reinterpretado**: é sobretudo espera, não transferência |
-| Escalabilidade fraca | até 6 núcleos | cresce até 16 núcleos e fica estável até 128 | **Novo**: patamar ligado à banda por chiplet (hipótese) |
+| Escalabilidade fraca | até 6 núcleos | cresce até 16 núcleos e fica estável até 128; em 2 nós, estável de 32 a 256, e c núcleos em 2 nós ≈ c/2 em 1 nó | **Novo**: a perda é dentro do nó (banda), entre nós quase não há perda (11.9) |
 | CUDA `basic` × `tiled` | `tiled` 1,6× mais lenta | `tiled` 1,4× mais lenta | **Confirmado** em outra arquitetura; causa ainda sem profiler |
 | Vazão da CUDA | 41 a 49 bilhões/s | 147 a 163 bilhões/s | ~3,4× (a banda é ~4,5×): o kernel não é limitado pela memória (hipótese) |
 | OpenMP-GPU | gcc: forma "linhas + `simd`" a melhor; ~1 ms fixo por geração | `nvc`: a mesma forma era a pior; `teams loop collapse(2)` 17 a 75× mais rápida, sem custo fixo | **Novo**: o mapeamento ideal depende do compilador; o custo fixo era do gcc |
