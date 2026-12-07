@@ -10,6 +10,8 @@
 #   [3] TIMING que não confere com o pedido (versão trocada, procs errado): erro
 #   [4] binário ausente: erro de uso antes de rodar qualquer coisa
 #   [5] execução que trava: morta no --timeout e relatada como erro
+#   [6] perfis: completa mede a sequencial em todos os N e gerações da GPU, rapida só em
+#       100, e opções explícitas valem por cima do perfil
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 2
@@ -144,6 +146,37 @@ if [ $rc -eq 1 ] && grep -q 'passou de 1' "$TMP/t.log" && [ $(( $(date +%s) - t0
     ok "execução travada é morta e vira erro"
 else
     bad "execução travada é morta e vira erro (código $rc)"
+fi
+
+echo "[6] Perfis e baseline da GPU (--dry-run, sem rodar nada)"
+dry() { $RUN --dry-run "$@" 2>&1; }
+n_seq=$(dry --suite gpu | grep -c '^\[gpu\] seq ')
+n_gpu=$(dry --suite gpu | grep -c '^\[gpu\] cuda_basic ')
+if [ "$n_seq" -gt 0 ] && [ "$n_seq" -eq "$n_gpu" ]; then
+    ok "completa: sequencial em todos os N e gerações da GPU ($n_seq configurações)"
+else
+    bad "completa: sequencial em todos os N e gerações (seq=$n_seq, cuda_basic=$n_gpu)"
+fi
+if dry --suite gpu | grep -q '^\[gpu\] seq 32768x32768 gens=1000 '; then
+    ok "completa: inclui a sequencial em 32768² x 1000"
+else
+    bad "completa: inclui a sequencial em 32768² x 1000"
+fi
+if [ "$(dry --profile rapida --suite gpu | grep '^\[gpu\] seq ' | grep -vc 'gens=100 ')" -eq 0 ] && \
+   dry --profile rapida --suite gpu | grep -q '^\[gpu\] seq .* gens=100 '; then
+    ok "rapida: sequencial da GPU só em 100 gerações"
+else
+    bad "rapida: sequencial da GPU só em 100 gerações"
+fi
+if [ "$(dry --profile rapida --suite gpu --gpu-seq-gens 10 | grep '^\[gpu\] seq ' | grep -vc 'gens=10 ')" -eq 0 ]; then
+    ok "opção explícita vale por cima do perfil"
+else
+    bad "opção explícita vale por cima do perfil"
+fi
+if dry --quick | grep -q '^perfil teste:' && [ "$(dry --suite gpu --gpu-seq-gens | grep -c '^\[gpu\] seq ')" -eq 0 ]; then
+    ok "--quick = perfil teste; --gpu-seq-gens sem valores = sem sequencial"
+else
+    bad "--quick = perfil teste; --gpu-seq-gens sem valores = sem sequencial"
 fi
 
 echo

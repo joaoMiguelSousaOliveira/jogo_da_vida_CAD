@@ -2,11 +2,20 @@
 """
 Matriz de experimentos do Jogo da Vida (PR 5): um comando, um CSV pronto para análise.
 
-    python3 tools/run_experiments.py                       # as três suítes, padrão local
+    python3 tools/run_experiments.py                       # perfil completa (slides, NPAD)
+    python3 tools/run_experiments.py --profile rapida      # minutos, para conferir mudanças
+    python3 tools/run_experiments.py --profile teste       # segundos (= --quick)
     python3 tools/run_experiments.py --suite strong weak   # só CPU
     python3 tools/run_experiments.py --suite gpu --versions cuda_tiled omp_gpu
-    python3 tools/run_experiments.py --quick               # matriz mínima (teste do script)
+    python3 tools/run_experiments.py --dry-run             # só lista o que rodaria
     make experiments EXP_ARGS="--suite gpu"
+
+Perfis (--profile; qualquer opção explícita vale por cima do perfil)
+  teste     N = 256/512, 10 gerações, 2 medidas: testa o script e os gráficos. Segundos.
+  rapida    strong 4096 e 8192; weak 4096 colunas x 1024 linhas por núcleo; GPU até 8192
+            com 10/100/1000 gerações, mas a sequencial só em 100; 3 medidas. Minutos.
+  completa  a matriz do plano (padrões abaixo), com a sequencial da GPU em TODOS os
+            tamanhos e gerações, inclusive 32768² x 1000. É a dos slides (NPAD).
 
 Suítes
   strong  escalabilidade forte na CPU: N fixo (--strong-sizes), gerações fixas, todas as
@@ -17,7 +26,8 @@ Suítes
           --weak-rows x (P*T), ou seja, trabalho por núcleo constante. Para cada contagem
           c roda MPI puro (c x 1) e OpenMP puro (1 x c), mais a sequencial com c = 1.
   gpu     N de --gpu-sizes, gerações de --gpu-gens, versões cuda_basic, cuda_tiled e
-          omp_gpu; a sequencial entra nas gerações de --gpu-seq-gens (baseline do speedup).
+          omp_gpu; a sequencial (baseline do speedup) é medida em todas as gerações de
+          --gpu-gens, inclusive as maiores (--gpu-seq-gens restringe, para rodadas rápidas).
 
 Cada configuração: --warmup execuções descartadas e --runs medidas. Toda execução:
   - tem o checksum conferido contra o da life_seq na mesma entrada (pelo sha256) e
@@ -72,6 +82,22 @@ GPU_VERSIONS = ["cuda_basic", "cuda_tiled", "omp_gpu"]
 # remove as herdadas, para um job script não alterar o experimento sem aparecer no CSV.
 SCRUB_ENV = ["LIFE_REDUCE_EVERY", "LIFE_HALO", "LIFE_VARIANT", "OMP_NUM_THREADS",
              "OMP_PROC_BIND", "OMP_PLACES", "OMP_TARGET_OFFLOAD", "OMP_DYNAMIC"]
+
+# Perfis de rodada (--profile). "completa" é o padrão do argparse acima; os outros só
+# trocam padrões, e qualquer opção passada explicitamente vale por cima.
+PROFILES = {
+    # segundos: testa o script e a cadeia até os gráficos; números sem valor
+    "teste": dict(runs=2, warmup=1, cores=[1, 2, 4], strong_sizes=[256], strong_gens=10,
+                  weak_width=256, weak_rows=64, weak_gens=10,
+                  gpu_sizes=[256, 512], gpu_gens=[10]),
+    # minutos: mesmas suítes em tamanhos menores, sequencial da GPU só em 100 gerações;
+    # para conferir uma mudança ou ensaiar a apresentação, não para os slides
+    "rapida": dict(runs=3, warmup=1, strong_sizes=[4096, 8192], weak_width=4096,
+                   weak_rows=1024, gpu_sizes=[1024, 2048, 4096, 8192], gpu_seq_gens=[100]),
+    # a matriz do plano, com a sequencial em TODOS os tamanhos e gerações da GPU
+    # (inclusive 32768² com 1000 gerações): é a que vai para os slides (NPAD)
+    "completa": {},
+}
 
 RAW_COLS = ["suite", "version", "halo", "w", "h", "gens", "gens_run", "procs", "threads",
             "rep", "read_ms", "h2d_ms", "compute_ms", "d2h_ms", "write_ms", "total_ms",
@@ -378,8 +404,9 @@ def parse_args(ncores):
                                  epilog=__doc__.split("\n\n", 1)[1])
     ap.add_argument("--suite", nargs="+", choices=["strong", "weak", "gpu"],
                     default=["strong", "weak", "gpu"])
-    ap.add_argument("--quick", action="store_true",
-                    help="matriz mínima e rápida (testa o script, não serve para os slides)")
+    ap.add_argument("--profile", choices=sorted(PROFILES), default="completa",
+                    help="conjunto de padrões (ver PERFIS abaixo); opções explícitas valem por cima")
+    ap.add_argument("--quick", action="store_true", help="o mesmo que --profile teste")
     ap.add_argument("--runs", type=int, default=5, help="execuções medidas (padrão 5)")
     ap.add_argument("--warmup", type=int, default=1, help="execuções descartadas (padrão 1)")
     ap.add_argument("--cores", type=int, nargs="+",
@@ -395,8 +422,9 @@ def parse_args(ncores):
     ap.add_argument("--gpu-sizes", type=int, nargs="+",
                     default=[1024, 2048, 4096, 8192, 16384, 32768])
     ap.add_argument("--gpu-gens", type=int, nargs="+", default=[10, 100, 1000])
-    ap.add_argument("--gpu-seq-gens", type=int, nargs="*", default=[100],
-                    help="gerações em que a sequencial é medida na suíte gpu")
+    ap.add_argument("--gpu-seq-gens", type=int, nargs="*", default=None,
+                    help="gerações em que a sequencial é medida na suíte gpu (padrão: todas "
+                         "as de --gpu-gens; sem valores: nenhuma)")
     ap.add_argument("--versions", nargs="+", choices=GPU_VERSIONS, default=GPU_VERSIONS,
                     help="versões de GPU")
     ap.add_argument("--mpi-launch",
@@ -409,13 +437,19 @@ def parse_args(ncores):
                     help="cache dos checksums de referência da life_seq")
     ap.add_argument("--timeout", type=float, default=3600, help="segundos por execução")
     ap.add_argument("-o", "--outdir", type=Path, help="pasta de saída")
-    if ap.parse_known_args()[0].quick:
-        # Só troca os padrões: o que for passado explicitamente continua valendo.
-        ap.set_defaults(runs=2, warmup=1, cores=[c for c in (1, 2, 4) if c <= ncores],
-                        strong_sizes=[256], strong_gens=10,
-                        weak_width=256, weak_rows=64, weak_gens=10,
-                        gpu_sizes=[256, 512], gpu_gens=[10], gpu_seq_gens=[10])
+    ap.add_argument("--dry-run", action="store_true",
+                    help="só lista as configurações que seriam rodadas e sai")
+    pre = ap.parse_known_args()[0]
+    profile = "teste" if pre.quick else pre.profile
+    # Só troca os padrões: o que for passado explicitamente continua valendo.
+    defaults = dict(PROFILES[profile])
+    if "cores" in defaults:
+        defaults["cores"] = [c for c in defaults["cores"] if c <= ncores]
+    ap.set_defaults(**defaults)
     args = ap.parse_args()
+    args.profile = profile
+    if args.gpu_seq_gens is None:
+        args.gpu_seq_gens = list(args.gpu_gens)
     if args.runs < 1 or args.warmup < 0:
         ap.error("--runs >= 1 e --warmup >= 0")
     if args.cores and any(c < 1 for c in args.cores):
@@ -431,6 +465,13 @@ def main():
     ncores, cpus = physical_cores()
     args = parse_args(ncores)
     jobs = plan(args, ncores)
+    if args.dry_run:
+        for suite, version, w, h, gens, procs, threads, halo in jobs:
+            print(f"[{suite}] {version}{'/' + halo if halo else ''} {w}x{h} gens={gens}"
+                  f" P={procs} T={threads}")
+        print(f"perfil {args.profile}: {len(jobs)} configurações x ({args.warmup} aquecimento"
+              f" + {args.runs} medidas)")
+        return 0
 
     runner_bins = {"seq": BIN / "life_seq", "mpi_omp": BIN / "life_mpi_omp",
                    "cuda_basic": BIN / "life_cuda", "cuda_tiled": BIN / "life_cuda",
@@ -457,12 +498,13 @@ def main():
         return 2
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    outdir = args.outdir or RESULTS / f"{stamp}_{platform.node()}{'_quick' if args.quick else ''}"
+    outdir = args.outdir or RESULTS / f"{stamp}_{platform.node()}_{args.profile}"
     outdir.mkdir(parents=True, exist_ok=True)
     args.ref_cache.parent.mkdir(parents=True, exist_ok=True)
 
     runner = Runner(args, runner_bins, outdir)
-    runner.say(f"{len(jobs)} configurações x ({args.warmup} aquecimento + {args.runs} medidas);"
+    runner.say(f"perfil {args.profile}: {len(jobs)} configurações x ({args.warmup} aquecimento + "
+               f"{args.runs} medidas);"
                f" {ncores} núcleos físicos; saída em {outdir}")
 
     inputs = {}

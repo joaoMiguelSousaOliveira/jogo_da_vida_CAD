@@ -142,23 +142,29 @@ PLOT_PY ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 bench-plot:
 	$(PLOT_PY) tools/plot_benchmark.py results/sequencial/benchmark_seq.csv -l "Sequencial"
 
-# Matriz de experimentos do PR 5 (CSV, resumo e metadados em results/experimentos/<data>_<máquina>/).
-#   make experiments                                  strong + weak + gpu, padrões locais
-#   make experiments EXP_ARGS="--suite strong weak"   só CPU
-#   make experiments EXP_ARGS="--quick"               matriz mínima (teste do script)
+# Matriz de experimentos do PR 5 (CSV, resumo e metadados em
+# results/experimentos/<data>_<máquina>_<perfil>/). Perfis (EXP_PROFILE):
+#   completa  padrão: a matriz do plano, sequencial da GPU em todos os tamanhos e
+#             gerações (inclusive 32768² x 1000); a rodada dos slides, no NPAD
+#   rapida    tamanhos menores, sequencial da GPU só em 100 gerações; minutos
+#   teste     matriz mínima, segundos; testa o script e os gráficos
+#   make experiments EXP_PROFILE=rapida
+#   make experiments EXP_ARGS="--suite strong weak"   só CPU (opções valem por cima do perfil)
+#   make experiments EXP_ARGS="--dry-run"             só lista as configurações
 #   make test-experiments                             testes do próprio script
 # Precisa dos binários das versões usadas (make mpi, make cuda, make omp-gpu).
 # No NPAD: jobs/npad_cpu.sbatch e jobs/npad_gpu.sbatch.
+EXP_PROFILE ?= completa
 EXP_ARGS ?=
 
 .PHONY: experiments test-experiments
 experiments: all
-	python3 tools/run_experiments.py $(EXP_ARGS)
+	python3 tools/run_experiments.py --profile $(EXP_PROFILE) $(EXP_ARGS)
 
 test-experiments: all mpi
 	./tests/test_experiments.sh
 
-# Gráficos e tabelas do PR 6 a partir de uma rodada (padrão: a mais recente sem _quick).
+# Gráficos e tabelas do PR 6 a partir de uma rodada (padrão: a mais recente fora do perfil teste).
 #   make plots                                        PNGs + tabelas.md em <rodada>/figuras/
 #   make plots PLOT_RUN=results/experimentos/<rodada> PLOT_ARGS="--format png svg"
 #   make test-plots                                   testes do script de gráficos

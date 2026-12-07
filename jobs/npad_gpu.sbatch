@@ -6,8 +6,10 @@
 #
 # A CONFIRMAR no NPAD antes do primeiro uso: partição de GPU, sintaxe do --gres,
 # limite de tempo e módulos (CUDA, compilador com offload OpenMP).
-# Memória: 32768² usa 1 GiB por grade (2 na GPU, 1 a 2 no host); a sequencial de
-# referência em 32768² x 1000 gerações leva alguns minutos (fica em cache).
+# Perfil completa (padrão): a sequencial (baseline) é medida em todos os tamanhos e
+# gerações, inclusive 32768² x 1000 (~2,6 min por execução na máquina de
+# desenvolvimento, x 7 com aquecimento e referência): a suíte gpu inteira foi estimada
+# em ~45 min lá. Memória: 32768² usa 1 GiB por grade (2 na GPU, 1 a 2 no host).
 #SBATCH --job-name=life-gpu
 #SBATCH --partition=CONFIRMAR        # A CONFIRMAR: o sbatch recusa até trocar
 #SBATCH --nodes=1
