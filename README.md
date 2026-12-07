@@ -25,6 +25,9 @@ tests/test_grid_io.c   testes unitários do header de I/O
 tests/test_timing.sh   verifica o contrato TIMING de qualquer simulador
 tests/test_timing_lib.py testes unitários do validador (inclui NaN/infinito)
 tools/timing_lib.py    parser/validador da linha TIMING (usado pelo benchmark e pelos testes)
+tools/run_experiments.py matriz de experimentos (escalabilidade forte/fraca e GPU) -> CSV
+tests/test_experiments.sh testes do script de experimentos
+jobs/npad_*.sbatch     jobs SLURM dos experimentos no NPAD (CPU e GPU)
 ```
 
 ## Compilação
@@ -39,6 +42,7 @@ make mpi && make test-mpi    # versão MPI + OpenMP e sua suíte (precisa de mpi
 make omp-gpu && make test-omp-gpu   # OpenMP em GPU (precisa de compilador com offload)
 make data                    # gera data/soup_{1024,4096,8192,16384}.bin (d=0.35, semente 42)
 make data SIZES=32768        # 32768² (1 GiB) se houver disco/memória
+make experiments             # matriz de experimentos (ver "Experimentos")
 ```
 
 ## Versão sequencial (baseline oficial de speedup)
@@ -420,6 +424,80 @@ paga a barreira (`__syncthreads`), carrega 33% de células extras (o halo) e faz
 de carga com só 84 das 256 threads ativas. As duas variantes continuam
 disponíveis para os experimentos. Esses números são da máquina local e precisam ser refeitos no NPAD.
 
+## Experimentos
+
+`tools/run_experiments.py` roda a matriz inteira com um comando e grava os resultados em
+`results/experimentos/<data>_<máquina>/`. É de lá que saem os números dos slides.
+
+```bash
+make && make mpi && make cuda && make omp-gpu OMPGPU_CC=gcc-15
+make experiments                                   # strong + weak + gpu
+make experiments EXP_ARGS="--suite strong weak"    # só CPU
+make experiments EXP_ARGS="--suite gpu --versions cuda_tiled omp_gpu --gpu-sizes 4096 16384"
+make experiments EXP_ARGS="--quick"                # matriz mínima, para testar o script
+python3 tools/run_experiments.py --help            # todas as opções
+```
+
+| Suíte | O que varia | Padrão |
+| --- | --- | --- |
+| `strong` | todas as divisões P×T de cada contagem de núcleos (1×4, 2×2, 4×1 ...), N fixo; halo `overlap` e `sendrecv` com P > 1; sequencial como baseline | N = 4096, 8192, 16384; 100 gerações; núcleos 1, 2, 4, ... até os núcleos **físicos** |
+| `weak` | altura = linhas por núcleo × P×T (trabalho por núcleo constante); MPI puro (c×1) e OpenMP puro (1×c) | largura 8192, 2048 linhas por núcleo, 100 gerações |
+| `gpu` | N e gerações; `cuda_basic`, `cuda_tiled`, `omp_gpu`; sequencial em 100 gerações | N = 1024 ... 32768; 10, 100 e 1000 gerações |
+
+Todas as configurações usam a mesma sopa (densidade 0,35, semente 42; gerada se faltar),
+1 execução de aquecimento descartada e 5 medidas (`--warmup`, `--runs`). Regras aplicadas a
+**cada** execução:
+
+- **Checksum igual ao da sequencial** na mesma entrada e no mesmo número de gerações. A
+  referência é rodada uma vez com a `life_seq` e guardada em `results/experimentos/ref_checksums.json`
+  (chave: sha256 da entrada + gerações). Execução que não bate fica no `raw.csv` com
+  `checksum_ok=0`, sai do resumo e o script termina com código 1.
+- **TIMING conferido contra o pedido**: `version`, `w`, `h`, `gens`, `procs`, `threads` (e o
+  `halo` no MPI) têm de ser os pedidos. Um `mpirun` que subiu menos ranks, ou um binário
+  trocado, vira erro em vez de número errado.
+- **Ambiente fixo**: as variáveis `LIFE_*` e `OMP_*` herdadas são descartadas; o script define
+  `OMP_NUM_THREADS`, `OMP_PROC_BIND=close`, `OMP_PLACES=cores` e, no OpenMP-GPU,
+  `OMP_TARGET_OFFLOAD=MANDATORY`. Cada rank MPI fica preso a T núcleos (`--mpi-launch`, padrão
+  `mpirun -np {procs} --map-by slot:PE={threads} --bind-to core`; no SLURM,
+  `srun -n {procs} -c {threads} --cpu-bind=cores`); as versões de um processo só ficam presas ao
+  primeiro núcleo disponível (`taskset`). A saída dos simuladores vai para `/dev/null`.
+
+Arquivos gerados:
+
+- `raw.csv`: uma linha por execução medida, com `suite, version, halo, w, h, gens, gens_run,
+  procs, threads, rep`, os seis tempos do contrato, `comm_ms`, `mcups`, `checksum`,
+  `checksum_ref` e `checksum_ok`. É gravado a cada execução, então um job interrompido não perde
+  o que já rodou.
+- `summary.csv`: uma linha por configuração, só com as execuções válidas: mediana, desvio e
+  mínimo de `compute_ms`, medianas dos outros tempos, de `comm_ms` e de MCUPS. Speedup e
+  eficiência são calculados a partir dele (PR 6), sobre a linha `version=seq` da mesma suíte.
+- `meta.json`: máquina, CPU, núcleos físicos e lógicos permitidos, memória, GPU, driver,
+  `nvcc`, `gcc`, `mpicc --showme`, `mpirun --version`, o lançador MPI, os comandos de
+  compilação (`make -n -B`), o hash do commit (e se havia mudanças não commitadas), as entradas
+  com sha256 e os argumentos usados.
+- `log.txt`: cada configuração, na ordem, com o comando exato da primeira medida.
+
+**Escolha de núcleos.** `--cores` limita-se aos núcleos físicos do cpuset (hyperthreads
+dividem as unidades de execução e distorcem a escalabilidade); passar mais do que isso gera um
+aviso, porque o resultado não serve para os slides. Para medir só algumas contagens:
+`--cores 1 2 4 8`.
+
+**No NPAD** (SLURM), na raiz do repositório:
+
+```bash
+sbatch jobs/npad_cpu.sbatch                                  # strong + weak, nó exclusivo
+sbatch jobs/npad_gpu.sbatch                                  # gpu
+sbatch --export=ALL,EXP_ARGS="--strong-sizes 8192 16384" jobs/npad_cpu.sbatch
+```
+
+Antes do primeiro uso, preencha nos dois scripts o que está marcado **A CONFIRMAR**: partição
+(o `sbatch` recusa o valor de exemplo de propósito), limite de tempo, `--gres` e os
+`module load`.
+
+Custo de referência: a matriz padrão completa (119 configurações, 1 + 5 execuções cada) levou
+34 min numa máquina com Ryzen 5 5500 (6 núcleos) e RTX 2060 SUPER, dos quais a maior parte
+foi a suíte `gpu` em 32768² com 1000 gerações. A matriz `--quick` leva cerca de 10 s.
+
 ## Limites
 
 Há três limites diferentes, com origens diferentes. Para os tamanhos do projeto
@@ -561,6 +639,7 @@ make test-asan                                    # life_seq sob AddressSanitize
 make test-cuda                                    # CUDA: corretude, TIMING, extinção, gens=0 (basic e tiled)
 make test-mpi                                     # MPI: matriz P x T x halo, TIMING, erros (Open MPI)
 make test-omp-gpu                                 # OpenMP-GPU: corretude, TIMING, "rodou na GPU"
+make test-experiments                             # script de experimentos: --quick e erros detectados
 SIM="mpirun -np 1 ./bin/life_mpi_omp" tests/run_tests.sh   # P > 1: use make test-mpi (h >= P)
 ```
 

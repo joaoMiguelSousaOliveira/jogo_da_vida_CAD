@@ -6,6 +6,7 @@
 #   make test-asan  suíte da life_seq com AddressSanitizer + UBSan (caminho escalar)
 #   make data       gera as sopas usadas nos experimentos em data/
 #   make cuda       versão CUDA (precisa de nvcc); make test-cuda para testá-la
+#   make experiments  matriz de experimentos (PR 5); make test-experiments
 #   make clean
 #
 # Para usar o I/O comum em outra versão:
@@ -130,6 +131,22 @@ bench: $(BIN)/life_seq
 # Gráficos a partir do CSV (PNGs em results/sequencial/)
 bench-plot:
 	.venv/bin/python tools/plot_benchmark.py results/sequencial/benchmark_seq.csv -l "Sequencial"
+
+# Matriz de experimentos do PR 5 (CSV, resumo e metadados em results/experimentos/<data>_<máquina>/).
+#   make experiments                                  strong + weak + gpu, padrões locais
+#   make experiments EXP_ARGS="--suite strong weak"   só CPU
+#   make experiments EXP_ARGS="--quick"               matriz mínima (teste do script)
+#   make test-experiments                             testes do próprio script
+# Precisa dos binários das versões usadas (make mpi, make cuda, make omp-gpu).
+# No NPAD: jobs/npad_cpu.sbatch e jobs/npad_gpu.sbatch.
+EXP_ARGS ?=
+
+.PHONY: experiments test-experiments
+experiments: all
+	python3 tools/run_experiments.py $(EXP_ARGS)
+
+test-experiments: all mpi
+	./tests/test_experiments.sh
 
 # Versão CUDA (precisa de nvcc; fora do `make` padrão para não quebrar quem não tem GPU).
 #   make cuda                       SASS para sm_75 (RTX 2060 Super) e sm_80 (A100) + PTX
