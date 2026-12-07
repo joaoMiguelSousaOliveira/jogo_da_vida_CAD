@@ -93,6 +93,28 @@ $(BIN)/life_mpi_omp: tools/life_mpi_omp.c common/grid_io.c include/grid_io.h inc
 test-mpi: all mpi
 	./tests/test_mpi.sh
 
+# Versão OpenMP em GPU (offload; fora do `make` padrão, como a CUDA e o MPI).
+#   make omp-gpu                        gcc com offload nvptx (pacote gcc-15-offload-nvptx)
+#   make omp-gpu OMPGPU_CC=nvc OMPGPU_FLAGS="-O3 -mp=gpu -gpu=cc75,cc80"    NVIDIA HPC SDK
+#   make test-omp-gpu                   corretude, TIMING e "rodou mesmo na GPU"
+# -fno-stack-protector -fcf-protection=none: o gcc do Ubuntu liga as duas por
+# padrão, e o código gerado para a GPU (nvptx) não as suporta (__stack_chk_guard
+# não existe no dispositivo). Precisam valer no binário todo: o código da GPU
+# sai da mesma compilação do host (LTO), e -foffload-options não basta.
+# O make não rastreia mudança de flags: apague bin/life_omp_gpu antes de trocar.
+OMPGPU_CC    ?= gcc
+OMPGPU_FLAGS ?= -O3 -std=c11 -Wall -Wextra -fopenmp -foffload=nvptx-none \
+                -fno-stack-protector -fcf-protection=none
+
+.PHONY: omp-gpu test-omp-gpu
+omp-gpu: $(BIN)/life_omp_gpu
+
+$(BIN)/life_omp_gpu: tools/life_omp_gpu.c common/grid_io.c include/grid_io.h include/timing.h | $(BIN)
+	$(OMPGPU_CC) $(CPPFLAGS) $(OMPGPU_FLAGS) $< common/grid_io.c -o $@
+
+test-omp-gpu: all omp-gpu
+	./tests/test_omp_gpu.sh
+
 # Benchmark da versão sequencial (CSV em results/sequencial/).
 # Mede compute_ms (sem I/O) da linha TIMING; BENCH_WARMUP execuções são descartadas.
 BENCH_SIZES ?= 128 256 512 1024 2048 4096
