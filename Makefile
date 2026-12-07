@@ -144,8 +144,10 @@ bench-plot:
 
 # Matriz de experimentos do PR 5 (CSV, resumo e metadados em
 # results/experimentos/<data>_<máquina>_<perfil>/). Perfis (EXP_PROFILE):
-#   completa  padrão: a matriz do plano, sequencial da GPU em todos os tamanhos e
-#             gerações (inclusive 32768² x 1000); a rodada dos slides, no NPAD
+#   slides    a rodada da apresentação (padrão dos jobs do NPAD): a completa sem o
+#             strong 8192² e sem as 1000 gerações da GPU; sequencial em todos os tamanhos
+#   completa  padrão aqui: a matriz inteira, sequencial da GPU em todos os tamanhos e
+#             gerações (inclusive 32768² x 1000), para quando o time precisar
 #   rapida    tamanhos menores, sequencial da GPU só em 100 gerações; minutos
 #   teste     matriz mínima, segundos; testa o script e os gráficos
 #   make experiments EXP_PROFILE=rapida

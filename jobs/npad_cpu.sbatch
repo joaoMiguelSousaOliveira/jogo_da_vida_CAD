@@ -3,6 +3,9 @@
 #
 #   sbatch jobs/npad_cpu.sbatch                                   (na raiz do repositório)
 #   sbatch --export=ALL,EXP_PROFILE=teste jobs/npad_cpu.sbatch     ensaio curto (minutos)
+#   sbatch --export=ALL,EXP_PROFILE=completa jobs/npad_cpu.sbatch  matriz inteira (sem cortes)
+#
+# Perfil padrão: slides, a rodada que vai para a apresentação (ver os perfis no README).
 #   sbatch --export=ALL,EXP_ARGS="--suite strong" jobs/npad_cpu.sbatch
 #
 # Nó amd-512: 2 x AMD de 64 núcleos (128 físicos, 256 com SMT), 512 GB. --exclusive: outra
@@ -62,7 +65,15 @@ make
 make mpi
 make deps || true
 
+# Evidência de binding no log do job (o run_experiments descarta a saída dos ranks):
+# onde o mpirun prende cada rank em três divisões típicas (MPI puro, híbrido, quase OpenMP).
+for pt in 128:1 16:8 2:64; do
+    echo "== binding P=${pt%:*} T=${pt#*:}"
+    { mpirun -np "${pt%:*}" --map-by "slot:PE=${pt#*:}" --bind-to core --report-bindings true 2>&1 ||
+        echo "(report-bindings falhou; seguindo)"; } | sed -n '1,3p;$p'
+done
+
 # mpirun do Open MPI dentro da alocação: cada rank preso a {threads} núcleos físicos.
-python3 tools/run_experiments.py --profile "${EXP_PROFILE:-completa}" --suite strong weak \
+python3 tools/run_experiments.py --profile "${EXP_PROFILE:-slides}" --suite strong weak \
     --mpi-launch "mpirun -np {procs} --map-by slot:PE={threads} --bind-to core" \
     ${EXP_ARGS:-}

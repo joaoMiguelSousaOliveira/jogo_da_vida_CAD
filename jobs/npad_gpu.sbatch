@@ -3,6 +3,9 @@
 #
 #   sbatch jobs/npad_gpu.sbatch                                   (na raiz do repositório)
 #   sbatch --export=ALL,EXP_PROFILE=teste jobs/npad_gpu.sbatch     ensaio curto (minutos)
+#   sbatch --export=ALL,EXP_PROFILE=completa jobs/npad_gpu.sbatch  matriz inteira (sem cortes)
+#
+# Perfil padrão: slides, a rodada que vai para a apresentação (ver os perfis no README).
 #   sbatch --partition=gpu-8-v100 jobs/npad_gpu.sbatch             outra GPU (V100)
 #
 # A conta SLURM NÃO fica no repositório: defina SBATCH_ACCOUNT no ~/.bashrc do NPAD
@@ -12,8 +15,9 @@
 # --exclusive: o nó tem 4 GPUs e costuma estar compartilhado. A sequencial (baseline)
 # roda no mesmo nó, então outros jobs nele podem afetar o tempo dela: o meta.json
 # registra o nó e o log do job, o squeue do momento.
-# Perfil completa: a sequencial é medida em todos os N e gerações, inclusive
-# 32768² x 1000 (~2,6 min por execução na máquina de desenvolvimento, x 7).
+# Perfil slides: a sequencial em todos os N (até 32768²), com 10 e 100 gerações. O perfil
+# completa acrescenta 1000 gerações, inclusive 32768² x 1000 (~2,6 min por execução da
+# sequencial na máquina de desenvolvimento, x 7): ~3 vezes o tempo.
 # Memória: 32768² usa 1 GiB por grade (2 na GPU, 1 a 2 no host).
 #SBATCH --job-name=life-gpu
 #SBATCH --partition=gpu-4-a100
@@ -82,4 +86,4 @@ nvc --version | sed -n 2p; nvcc --version | tail -2 | head -1
 # Para o meta.json (make -n -B) registrar os comandos de compilação usados aqui.
 export CUDA_ARCH="sm_${CC_GPU}" CUDA_CCBIN=/usr/bin/g++ OMPGPU_CC=nvc \
        OMPGPU_FLAGS="-O3 -mp=gpu -gpu=cc${CC_GPU},cuda12.6"
-python3 tools/run_experiments.py --profile "${EXP_PROFILE:-completa}" --suite gpu ${EXP_ARGS:-}
+python3 tools/run_experiments.py --profile "${EXP_PROFILE:-slides}" --suite gpu ${EXP_ARGS:-}
