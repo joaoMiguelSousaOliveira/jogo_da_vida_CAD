@@ -2,7 +2,8 @@
 # Infraestrutura comum: I/O do grid.bin, geradores, checksum e testes.
 #
 #   make            compila as ferramentas em bin/ e a biblioteca lib/libgridio.a
-#   make test       roda os testes (SIM="comando" para testar outro simulador)
+#   make test       testa a life_seq (SIM="comando" para outro simulador) + contrato TIMING
+#   make test-asan  suíte da life_seq com AddressSanitizer + UBSan (caminho escalar)
 #   make data       gera as sopas usadas nos experimentos em data/
 #   make clean
 #
@@ -12,17 +13,21 @@
 CC      ?= gcc
 CFLAGS  ?= -O3 -Wall -Wextra -std=c11
 CPPFLAGS += -Iinclude
+# Flags extras de otimização, ex.: make clean && make OPT=-march=native
+# (o make não rastreia mudança de flags: faça `make clean` antes). Não é o padrão
+# porque um binário compilado no nó de login pode não rodar no nó de computação.
+OPT     ?=
 
 BIN   := bin
 LIB   := lib/libgridio.a
 TOOLS := gen_soup rle2grid gridsum gridcmp life_ref life_seq
-PROGS := $(addprefix $(BIN)/,$(TOOLS)) $(BIN)/test_grid_io
+PROGS := $(addprefix $(BIN)/,$(TOOLS)) $(BIN)/test_grid_io $(BIN)/test_life_kernel
 
 SIZES ?= 1024 4096 8192 16384
 SEED  ?= 42
 DENS  ?= 0.35
 
-.PHONY: all test test-timing data clean bench bench-plot cuda
+.PHONY: all test test-asan test-timing data clean bench bench-plot cuda
 
 all: $(PROGS) $(LIB)
 
@@ -30,19 +35,34 @@ $(LIB): common/grid_io.c include/grid_io.h | lib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o lib/grid_io.o
 	ar rcs $@ lib/grid_io.o
 
-$(BIN)/%: tools/%.c common/grid_io.c include/grid_io.h include/timing.h | $(BIN)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $< common/grid_io.c -o $@
+$(BIN)/%: tools/%.c common/grid_io.c include/grid_io.h include/timing.h include/life_kernel.h | $(BIN)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPT) $< common/grid_io.c -o $@
 
 $(BIN)/test_grid_io: tests/test_grid_io.c common/grid_io.c include/grid_io.h | $(BIN)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< common/grid_io.c -o $@
+
+# Teste unitário do kernel: flags de PRODUÇÃO (laço vetorizado) + páginas de guarda.
+$(BIN)/test_life_kernel: tests/test_life_kernel.c include/life_kernel.h | $(BIN)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPT) $< -o $@
 
 $(BIN) lib:
 	mkdir -p $@
 
 test: all
-	./tests/run_tests.sh
+	./bin/test_life_kernel
+	SIM="$${SIM:-./bin/life_seq}" ./tests/run_tests.sh
 	SIM="$${SIM:-./bin/life_seq}" ./tests/test_timing.sh
 	python3 ./tests/test_timing_lib.py
+
+# Suíte da life_seq com AddressSanitizer + UBSan, com as flags de produção.
+# ATENÇÃO: o gcc NÃO vetoriza o laço do kernel quando há -fsanitize (medido), então esta
+# suíte não exerce o código vetorizado; quem cobre isso é o bin/test_life_kernel (páginas
+# de guarda, binário de produção). Aqui ficam I/O, main e o caminho escalar.
+# Exige libasan/libubsan instaladas.
+test-asan: all
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPT) -g -fno-omit-frame-pointer -fsanitize=address,undefined \
+		-fno-sanitize-recover=all tools/life_seq.c common/grid_io.c -o $(BIN)/life_seq_asan
+	SIM=$(BIN)/life_seq_asan ./tests/run_tests.sh
 
 # Contrato de medição (include/timing.h) de qualquer simulador:
 #   make test-timing SIM="./bin/life_cuda"     (a CUDA só passa após o PR 4)
