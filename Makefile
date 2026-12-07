@@ -1,12 +1,14 @@
 # Jogo da Vida — IMD1116
 # Infraestrutura comum: I/O do grid.bin, geradores, checksum e testes.
 #
+#   make deps       confere os pré-requisitos de cada alvo (o que falta e como instalar)
 #   make            compila as ferramentas em bin/ e a biblioteca lib/libgridio.a
 #   make test       testa a life_seq (SIM="comando" para outro simulador) + contrato TIMING
 #   make test-asan  suíte da life_seq com AddressSanitizer + UBSan (caminho escalar)
 #   make data       gera as sopas usadas nos experimentos em data/
 #   make cuda       versão CUDA (precisa de nvcc); make test-cuda para testá-la
 #   make experiments  matriz de experimentos (PR 5); make test-experiments
+#   make plots      gráficos e tabelas de uma rodada (PR 6); make test-plots
 #   make clean
 #
 # Para usar o I/O comum em outra versão:
@@ -29,9 +31,13 @@ SIZES ?= 1024 4096 8192 16384
 SEED  ?= 42
 DENS  ?= 0.35
 
-.PHONY: all test test-asan test-timing data clean bench bench-plot cuda test-cuda
+.PHONY: all test test-asan test-timing data clean bench bench-plot cuda test-cuda deps
 
 all: $(PROGS) $(LIB)
+
+# O que está instalado e o que falta para cada alvo (ver "Pré-requisitos" no README).
+deps:
+	@./tools/check_deps.sh
 
 $(LIB): common/grid_io.c include/grid_io.h | lib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o lib/grid_io.o
@@ -128,9 +134,13 @@ BENCH_WARMUP ?= 1
 bench: $(BIN)/life_seq
 	python3 tools/benchmark_seq.py -s $(BENCH_SIZES) -g $(BENCH_GENS) -r $(BENCH_RUNS) -w $(BENCH_WARMUP)
 
+# Python com matplotlib para os gráficos: o .venv/ do projeto se existir, senão o
+# python3 do sistema (sudo apt install python3-matplotlib).
+PLOT_PY ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
+
 # Gráficos a partir do CSV (PNGs em results/sequencial/)
 bench-plot:
-	.venv/bin/python tools/plot_benchmark.py results/sequencial/benchmark_seq.csv -l "Sequencial"
+	$(PLOT_PY) tools/plot_benchmark.py results/sequencial/benchmark_seq.csv -l "Sequencial"
 
 # Matriz de experimentos do PR 5 (CSV, resumo e metadados em results/experimentos/<data>_<máquina>/).
 #   make experiments                                  strong + weak + gpu, padrões locais
@@ -147,6 +157,19 @@ experiments: all
 
 test-experiments: all mpi
 	./tests/test_experiments.sh
+
+# Gráficos e tabelas do PR 6 a partir de uma rodada (padrão: a mais recente sem _quick).
+#   make plots                                        PNGs + tabelas.md em <rodada>/figuras/
+#   make plots PLOT_RUN=results/experimentos/<rodada> PLOT_ARGS="--format png svg"
+#   make test-plots                                   testes do script de gráficos
+PLOT_RUN ?=
+PLOT_ARGS ?=
+.PHONY: plots test-plots
+plots:
+	$(PLOT_PY) tools/plot_experiments.py $(PLOT_RUN) $(PLOT_ARGS)
+
+test-plots:
+	PLOT_PY="$(PLOT_PY)" ./tests/test_plots.sh
 
 # Versão CUDA (precisa de nvcc; fora do `make` padrão para não quebrar quem não tem GPU).
 #   make cuda                       SASS para sm_75 (RTX 2060 Super) e sm_80 (A100) + PTX
