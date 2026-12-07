@@ -31,6 +31,10 @@ bad() { fail=$((fail + 1)); printf '  FALHA %s\n' "$1"; }
 
 # Exige o offload: se o runtime não achar a GPU, falha em vez de usar o host.
 export OMP_TARGET_OFFLOAD=MANDATORY
+# Um LIFE_REDUCE_EVERY herdado do ambiente (vazio ou inválido num script de job)
+# faria o simulador sair com erro de uso em testes que não têm nada a ver com
+# ele. Os casos que precisam de um valor passam o seu explicitamente.
+unset LIFE_REDUCE_EVERY
 
 echo "[1] run_tests.sh"
 if SIM="./bin/life_omp_gpu" "$ROOT/tests/run_tests.sh" > "$TMP/rt.log" 2>&1; then

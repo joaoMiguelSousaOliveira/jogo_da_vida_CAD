@@ -94,7 +94,9 @@ test-mpi: all mpi
 	./tests/test_mpi.sh
 
 # Versão OpenMP em GPU (offload; fora do `make` padrão, como a CUDA e o MPI).
-#   make omp-gpu                        gcc com offload nvptx (pacote gcc-15-offload-nvptx)
+#   make omp-gpu                        gcc com offload nvptx. O pacote de offload tem de
+#                                       ser da versão do gcc usado: gcc-15-offload-nvptx
+#                                       => OMPGPU_CC=gcc-15 se o `gcc` padrão for outro
 #   make omp-gpu OMPGPU_CC=nvc OMPGPU_FLAGS="-O3 -mp=gpu -gpu=cc75,cc80"    NVIDIA HPC SDK
 #   make test-omp-gpu                   corretude, TIMING e "rodou mesmo na GPU"
 # -fno-stack-protector -fcf-protection=none: o gcc do Ubuntu liga as duas por

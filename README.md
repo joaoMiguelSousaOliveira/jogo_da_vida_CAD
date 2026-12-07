@@ -252,15 +252,25 @@ make mpi && MPIRUN=mpiexec make test-mpi   # MPICH / Intel MPI
 `tools/life_omp_gpu.c` (compila para `bin/life_omp_gpu` com `make omp-gpu`, fora do `make` padrão).
 Offload com diretivas `target` do OpenMP; o compilador fica em `OMPGPU_CC`/`OMPGPU_FLAGS`.
 
+Escolha **um** compilador. O pacote de offload precisa ser da **mesma versão** do gcc que compila:
+`gcc-15-offload-nvptx` só serve ao `gcc-15`. Se o `gcc` do sistema for de outra versão, passe
+`OMPGPU_CC=gcc-15` (ou instale o pacote `gcc-NN-offload-nvptx` da versão do seu `gcc`).
+
 ```bash
-# gcc com offload para NVIDIA (Ubuntu: sudo apt install gcc-15-offload-nvptx)
-make omp-gpu
-# NVIDIA HPC SDK
-make omp-gpu OMPGPU_CC=nvc OMPGPU_FLAGS="-O3 -mp=gpu -gpu=cc75,cc80"
-make test-omp-gpu
+# (a) gcc com offload para NVIDIA — configuração testada: gcc 15.2 + gcc-15-offload-nvptx (Ubuntu)
+sudo apt install gcc-15-offload-nvptx
+make test-omp-gpu OMPGPU_CC=gcc-15                 # compila e testa
+
+# (b) NVIDIA HPC SDK — alternativa, não testada aqui
+make test-omp-gpu OMPGPU_CC=nvc OMPGPU_FLAGS="-O3 -mp=gpu -gpu=cc75,cc80"
 
 OMP_TARGET_OFFLOAD=MANDATORY ./bin/life_omp_gpu <entrada.bin> <saida.bin> <geracoes>
 ```
+
+**Ao trocar de compilador ou de flags, apague o binário antes** (`rm -f bin/life_omp_gpu`): o `make`
+não rastreia `OMPGPU_CC`/`OMPGPU_FLAGS` e reaproveitaria o executável anterior, e os testes
+passariam sem nunca usar o compilador novo. Passe as variáveis no mesmo `make test-omp-gpu` que
+compila e testa, como acima.
 
 Com o gcc do Ubuntu as flags padrão incluem `-fno-stack-protector -fcf-protection=none`: o Ubuntu
 liga essas proteções por padrão, e o código gerado para a GPU não as suporta
