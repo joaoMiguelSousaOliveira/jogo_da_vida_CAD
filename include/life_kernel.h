@@ -1,7 +1,7 @@
 /*
  * life_kernel.h — núcleo de cálculo do Jogo da Vida (B3/S23, Moore) para as
- * versões de CPU. Hoje é usado pela sequencial (life_seq); a versão MPI+OpenMP,
- * ainda a implementar, deve usar esta mesma função. A ideia é ter uma fonte
+ * versões de CPU: a sequencial (life_seq) e a MPI+OpenMP (life_mpi_omp) usam
+ * esta mesma função. A ideia é ter uma fonte
  * única do stencil: assim a comparação entre versões mede o paralelismo, e não
  * diferenças de kernel.
  *
