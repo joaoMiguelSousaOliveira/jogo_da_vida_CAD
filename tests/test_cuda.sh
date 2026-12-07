@@ -114,19 +114,24 @@ echo "[cuda] erros de uso"
     && ok "geracoes '10x' => exit 2" || bad "geracoes '10x' aceita"
 LIFE_REDUCE_EVERY=abc "$CUDA" "$TMP/soup.bin" "$TMP/out.bin" 10 >/dev/null 2>&1; [ $? -eq 2 ] \
     && ok "LIFE_REDUCE_EVERY invalido => exit 2" || bad "LIFE_REDUCE_EVERY invalido aceito"
+LIFE_REDUCE_EVERY= "$CUDA" "$TMP/soup.bin" "$TMP/out.bin" 10 >/dev/null 2>&1; [ $? -eq 2 ] \
+    && ok "LIFE_REDUCE_EVERY vazio => exit 2" || bad "LIFE_REDUCE_EVERY vazio aceito"
 
-# Altura acima do limite da CUDA (65535*8 = 524280 linhas): só o cabeçalho é
-# gravado (arquivo esparso via truncate), e a CUDA deve recusar ANTES de ler
-# as células. 1 coluna x 524288 linhas = 512 KiB.
+# Altura acima do limite da CUDA (65535*8 = 524280 linhas): arquivo esparso
+# de 1 coluna x 524288 linhas (512 KiB). A 1ª célula vale 2 (inválida): se a
+# CUDA lesse a grade inteira antes de checar a altura, o erro seria "valor de
+# célula inválido" e não "excede o limite". Assim o teste distingue a recusa
+# pelo cabeçalho de uma regressão para a checagem depois da leitura.
 python3 - "$TMP/tall.bin" <<'EOF'
 import struct, sys
 with open(sys.argv[1], "wb") as f:
     f.write(struct.pack("<ii", 1, 524288))
+    f.write(b"\x02")
     f.truncate(8 + 524288)
 EOF
 if out=$("$CUDA" "$TMP/tall.bin" "$TMP/out.bin" 1 2>&1 >/dev/null); [ $? -eq 1 ] \
         && grep -q "excede o limite" <<< "$out"; then
-    ok "altura 524288 > limite => recusada pelo cabecalho"
+    ok "altura 524288 > limite => recusada pelo cabecalho, sem ler as celulas"
 else
     bad "altura acima do limite: $out"
 fi

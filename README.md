@@ -165,7 +165,8 @@ no device e redução da população por bloco (shuffle + shared) com `atomicAdd
 
 ```bash
 make cuda                       # SASS sm_75 (RTX 2060 Super) + sm_80 (A100) + PTX compute_80
-make cuda CUDA_ARCH=native      # só a GPU desta máquina
+make cuda CUDA_ARCH=native      # só a GPU desta máquina (CUDA 11.6 ou mais novo)
+make cuda CUDA_ARCH=sm_75       # só Turing (CUDA 10.x, sem suporte a sm_80)
 make cuda CUDA_CCBIN=g++-13     # compilador host compatível com a versão do nvcc
 make test-cuda                  # suíte da CUDA (basic e tiled)
 
@@ -179,7 +180,9 @@ LIFE_VARIANT=tiled tests/validate.sh ./bin/life_seq ./bin/life_cuda 100 127 1024
 
 O binário padrão traz código nativo para Turing (sm_75) e Ampere (sm_80), então o mesmo
 `bin/life_cuda` roda na máquina local e no NPAD; em GPUs mais novas o PTX é compilado
-por JIT na primeira execução (fora do cronômetro, ver abaixo). O `make` não rastreia
+por JIT na primeira execução (fora do cronômetro, ver abaixo). Esse padrão precisa do
+**CUDA 11.0 ou mais novo** (primeira versão com `sm_80`). Com um toolkit mais antigo, use
+`CUDA_ARCH=sm_75`. O `make` não rastreia
 mudança de flags: apague `bin/life_cuda` antes de recompilar com outra `CUDA_ARCH`.
 O nvcc só aceita compiladores host até uma certa versão (o CUDA 12.4 suporta até o
 gcc 13); se o `g++` padrão for mais novo, use `CUDA_CCBIN`.
@@ -230,8 +233,11 @@ medidas e ficaram mais lentas. Uma era cada thread carregar a sua célula e as t
 carregarem o halo (+18 a 25%). A outra era um laço 2D (+30%). Nas duas, só algumas lanes e
 alguns warps fazem o trabalho extra, e esse desvio custa mais que a divisão.
 
-Mesmo assim a `tiled` perde da `basic`. O motivo é que o cache L1 da GPU já aproveita o reuso
-dos 8 vizinhos, que é justamente o que o tile tentaria explorar. Além disso, a `tiled` ainda
+Mesmo assim a `tiled` perde da `basic`. A explicação provável, **ainda não confirmada com
+profiler**, é que o cache L1 da GPU já aproveita o reuso dos 8 vizinhos, que é justamente o que
+o tile tentaria explorar. No WSL os contadores de desempenho da GPU não ficam acessíveis
+(`ERR_NVGPUCTRPERM`); para confirmar, rode o Nsight Compute no NPAD e compare a taxa de acerto
+no L1 (`l1tex__t_sector_hit_rate.pct`) e as paradas em barreira das duas variantes. Além disso, a `tiled` ainda
 paga a barreira (`__syncthreads`), carrega 33% de células extras (o halo) e faz uma 2ª passada
 de carga com só 84 das 256 threads ativas. As duas variantes continuam
 disponíveis para os experimentos. Esses números são da máquina local e precisam ser refeitos no NPAD.

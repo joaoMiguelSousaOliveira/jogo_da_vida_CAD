@@ -93,8 +93,10 @@ bench-plot:
 
 # Versão CUDA (precisa de nvcc; fora do `make` padrão para não quebrar quem não tem GPU).
 #   make cuda                       SASS para sm_75 (RTX 2060 Super) e sm_80 (A100) + PTX
-#                                   compute_80 (JIT em GPUs mais novas): roda nas duas GPUs
-#   make cuda CUDA_ARCH=native      só a GPU desta máquina (nvcc >= 11.5)
+#                                   compute_80 (JIT em GPUs mais novas): roda nas duas GPUs.
+#                                   Exige CUDA >= 11.0 (1ª versão com sm_80)
+#   make cuda CUDA_ARCH=native      só a GPU desta máquina (CUDA >= 11.6)
+#   make cuda CUDA_ARCH=sm_75       só Turing (toolkits CUDA 10.x)
 #   make cuda CUDA_ARCH=sm_80       só uma arquitetura
 #   make cuda CUDA_CCBIN=g++-13     compilador host (se o g++ padrão for novo demais
 #                                   para a versão do nvcc)

@@ -164,8 +164,10 @@ __global__ void step_basic(const uint8_t *__restrict__ src,
  * só as lanes 0-1 (ou 0 e 31) e os warps 0 e BY-1 fazem trabalho extra, e
  * o desvio custa mais que a divisão.
  *
- * Mesmo assim a tiled perde da basic (~1,65x): o cache L1 já captura o reuso
- * dos 8 vizinhos que o tile tenta explorar, e a tiled ainda paga a barreira,
+ * Mesmo assim a tiled perde da basic (~1,65x). Hipótese, AINDA NÃO confirmada
+ * com profiler (no WSL os contadores da GPU não estão acessíveis; medir com
+ * Nsight Compute no NPAD): o cache L1 já captura o reuso dos 8 vizinhos que o
+ * tile tenta explorar, e a tiled ainda paga a barreira,
  * 33% de células extras (halo) e a 2ª passada com só 84 de 256 threads
  * ativas. Ver a seção "Versão CUDA" do README.
  *
@@ -249,6 +251,14 @@ static void sanitize(char *dst, size_t cap, const char *src)
     dst[k] = '\0';
 }
 
+static void height_error(int32_t h)
+{
+    fprintf(stderr,
+            "altura %" PRId32 " excede o limite da versao CUDA (%" PRId32 " linhas); "
+            "veja a secao Limites do README\n",
+            h, CUDA_MAX_HEIGHT);
+}
+
 int main(int argc, char **argv)
 {
     const double t_start = timing_now_ms();
@@ -276,7 +286,9 @@ int main(int argc, char **argv)
 
     long reduce_every = 0;
     const char *re = getenv("LIFE_REDUCE_EVERY");
-    if (re && *re && parse_nonneg(re, &reduce_every)) {
+    /* Definida (mesmo vazia) => precisa ser válida: um LIFE_REDUCE_EVERY= em
+     * branco num script de job não pode virar K=0 em silêncio. */
+    if (re && parse_nonneg(re, &reduce_every)) {
         fprintf(stderr, "LIFE_REDUCE_EVERY deve ser um inteiro >= 0: '%s'\n", re);
         return 2;
     }
@@ -292,16 +304,20 @@ int main(int argc, char **argv)
         return 1;
     }
     if (h > CUDA_MAX_HEIGHT) {
-        fprintf(stderr,
-                "altura %" PRId32 " excede o limite da versao CUDA (%" PRId32 " linhas); "
-                "veja a secao Limites do README\n",
-                h, CUDA_MAX_HEIGHT);
+        height_error(h);
         return 1;
     }
     uint8_t *host;
     err = grid_read(argv[1], &w, &h, &host);
     if (err) {
         fprintf(stderr, "%s: %s\n", argv[1], grid_strerror(err));
+        return 1;
+    }
+    /* grid_read reabre o arquivo e relê as dimensões: se ele foi trocado entre
+     * as duas leituras, a nova altura também precisa respeitar o limite. */
+    if (h > CUDA_MAX_HEIGHT) {
+        height_error(h);
+        free(host);
         return 1;
     }
     const double read_ms = timing_now_ms() - t0;
