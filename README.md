@@ -282,6 +282,9 @@ código da GPU sai da mesma compilação do host (LTO).
 - **Dados residentes na GPU:** os dois buffers são alocados com `omp_target_alloc` e ficam no
   dispositivo durante todas as gerações (troca de ponteiros no host, `is_device_ptr` nas regiões).
   A grade só atravessa o barramento na ida (`h2d_ms`) e na volta (`d2h_ms`), com `omp_target_memcpy`.
+  Com 0 gerações nada vai para a GPU (a saída é a entrada): `h2d_ms`, `compute_ms` e `d2h_ms`
+  ficam 0, e uma grade que cabe na RAM mas não cabe duas vezes na GPU ainda pode ser regravada.
+  A verificação de offload continua valendo nesse caso.
 - **Kernel:** `target teams distribute parallel for` sobre as linhas e `simd` sobre as colunas.
   No gcc/nvptx, `parallel` vira warps e `simd` vira as 32 lanes de cada warp, então cada warp
   percorre uma linha com acessos coalescidos. A população, quando pedida, é somada na mesma passada
