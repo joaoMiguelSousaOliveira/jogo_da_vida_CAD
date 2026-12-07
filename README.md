@@ -36,6 +36,8 @@ make test                    # testa a life_seq e o contrato TIMING (SIM=... par
 make test-asan               # idem com AddressSanitizer + UBSan
 make data                    # gera data/soup_{1024,4096,8192,16384}.bin (d=0.35, semente 42)
 make data SIZES=32768        # 32768² (1 GiB) se houver disco/memória
+
+make mpi && make test-mpi    # versão MPI + OpenMP e sua suíte (precisa de mpicc/mpirun)
 ```
 
 ## Versão sequencial (baseline oficial de speedup)
@@ -43,9 +45,8 @@ make data SIZES=32768        # 32768² (1 GiB) se houver disco/memória
 A versão sequencial está em `tools/life_seq.c` e compila para `bin/life_seq`. **É o denominador
 de todo speedup e eficiência do projeto**, então precisa ser um baseline justo: um único thread,
 mas com o kernel escrito para o compilador vetorizar (SIMD dentro de um core). O kernel fica em
-`include/life_kernel.h`. Hoje só a `life_seq` o usa; a versão MPI+OpenMP (PR 2, ainda não
-implementada) deve reaproveitar a mesma função de linha, de modo que a comparação futura meça
-paralelismo e não diferença de kernel. O oráculo `bin/life_ref` continua ingênuo de propósito, só
+`include/life_kernel.h`, e a versão MPI+OpenMP usa a mesma função de linha, de modo que a
+comparação entre as duas meça paralelismo e não diferença de kernel. O oráculo `bin/life_ref` continua ingênuo de propósito, só
 para conferir corretude.
 
 ```bash
@@ -126,7 +127,7 @@ atualizadas por segundo): `w·h·gens_run / compute_ms / 1000`.
 ```bash
 make test-timing                              # valida o contrato da life_seq
 make test-timing SIM="./bin/life_cuda"        # Após PR 4
-SIM="mpirun -np 4 ./bin/life_mpi_omp" tests/test_timing.sh   # Após PR 2
+SIM="mpirun -np 4 ./bin/life_mpi_omp" tests/test_timing.sh   # MPI (make mpi antes)
 ```
 
 ## Benchmark e gráficos (versão sequencial)
@@ -154,6 +155,86 @@ Variáveis de benchmark:
 
 Colunas do CSV: `tempo_*_s` são tempos de **computação**; além de média, desvio, mínimo e
 máximo há `tempo_mediana_s`, `tempo_total_medio_s` (com I/O) e `mcups_medio`.
+
+## Versão MPI + OpenMP
+
+`tools/life_mpi_omp.c` (compila para `bin/life_mpi_omp` com `make mpi`, fora do `make` padrão).
+Usa o **mesmo kernel da sequencial** (`life_row` de `include/life_kernel.h`) e as mesmas flags
+(`-O3`, `OPT`), mais `-fopenmp`.
+
+```bash
+make mpi                                         # mpicc do PATH
+make mpi MPICC=$HOME/.local/openmpi/bin/mpicc    # outro wrapper
+make test-mpi                                    # suíte da versão MPI (~1,5 min)
+
+OMP_NUM_THREADS=3 mpirun -np 2 ./bin/life_mpi_omp <entrada.bin> <saida.bin> <geracoes>
+LIFE_HALO=sendrecv mpirun -np 4 ./bin/life_mpi_omp data/soup_4096.bin out.bin 100
+```
+
+**Design**
+
+- **Decomposição 1D por faixas de linhas** (`grid_partition`: o resto vai para os primeiros
+  ranks). Exige altura ≥ P; com menos linhas que processos, o programa sai com erro claro.
+- **Halo em anel:** cada rank guarda 2 linhas fantasma e troca com os vizinhos de cima e de
+  baixo a cada geração; o último rank é vizinho do primeiro (fronteira toroidal).
+  `LIFE_HALO=overlap` (padrão) posta `MPI_Isend/Irecv`, calcula o miolo da faixa (que não
+  depende do halo) enquanto ele chega, espera e calcula a 1ª e a última linha.
+  `LIFE_HALO=sendrecv` faz a troca bloqueante e depois calcula tudo.
+- **OpenMP:** `parallel for schedule(static)` sobre as linhas locais; `MPI_Init_thread` em modo
+  `FUNNELED` (só a thread mestre chama MPI, fora das regiões paralelas); buffers inicializados em
+  paralelo com o mesmo escalonamento (first touch, para o NUMA).
+- **I/O:** o rank 0 lê e distribui (`MPI_Scatterv`), e no fim reúne (`MPI_Gatherv`) e grava.
+  As contagens são em linhas (tipo derivado de `w` bytes), para não estourar o `int` do MPI.
+  O rank 0 libera a grade inteira durante o laço. MPI-IO fica como melhoria futura.
+- **Passo BSP global:** população por `MPI_Allreduce` na última geração e, com
+  `LIFE_REDUCE_EVERY=K`, a cada K gerações, parando se ela zerar (como na CUDA).
+
+**Medição.** Contrato `TIMING` com `version=mpi_omp`, `procs=P` e `threads=T`, impresso só pelo
+rank 0. `MPI_Barrier` antes de iniciar o cronômetro; `compute_ms` é o **máximo** entre os ranks.
+Extras: `comm_ms` (tempo de troca de halo + `Allreduce`, máximo entre os ranks), `halo`,
+`reduce_every`, `reductions` e `pop`. No modo `overlap`, `comm_ms` conta só a parte não escondida
+atrás do cálculo (postar + esperar). Em qualquer modo ele inclui a **espera pelo vizinho mais
+lento**, então mede sincronização além de transferência.
+
+**Resultados locais** (Ryzen 5 5500, 6 núcleos/12 threads, 1 nó NUMA, WSL2; Open MPI 4.1.6;
+mediana de 5 após 1 aquecimento; `--map-by slot:PE=T --bind-to core`,
+`OMP_PLACES=cores OMP_PROC_BIND=close`; checksum igual ao da sequencial em todas as execuções):
+
+| P×T | 4096², 200 ger.: speedup (overlap / sendrecv) | 1024², 2000 ger.: speedup (overlap / sendrecv) |
+|---|---:|---:|
+| 1×1 | 0,97 / 0,97 | 1,00 / 0,99 |
+| 1×2 | 1,35 / 1,40 | 1,71 / 1,82 |
+| 2×1 | 1,34 / 1,34 | 1,73 / 1,79 |
+| 1×3 | 1,59 / 1,59 | 2,35 / 2,36 |
+| 3×1 | 1,56 / 1,54 | 2,27 / 2,22 |
+| 1×6 | 1,78 / 1,73 | 2,79 / 2,95 |
+| 2×3 | 1,67 / 1,62 | 2,88 / 2,96 |
+| 3×2 | 1,74 / 1,70 | 2,65 / 2,81 |
+| 6×1 | 1,69 / 1,75 | 2,78 / 2,81 |
+
+Leitura (preliminar; refazer no NPAD):
+
+- **Satura cedo:** com 6 núcleos o speedup fica em ~1,75× (4096²) e ~2,9× (1024²). A sequencial
+  vetorizada já processa ~5,9 bilhões de células/s em 4096² (~18 GB/s de tráfego, com as duas
+  grades de 32 MiB fora do L3 de 16 MB), então a hipótese é limite de banda de memória; em 1024²
+  (2 MiB, cabe no L3) escala melhor, mas também satura, possivelmente por queda do clock de boost
+  com todos os núcleos ativos e pela banda do L3. Ainda não medido com contadores de hardware.
+- **MPI × OpenMP:** com o mesmo P×T, as combinações ficam próximas; `comm_ms` cresce com P
+  (6×1 em 4096²: ~55-65 ms de ~330 ms) e é ~2 ms com P = 1.
+- **overlap × sendrecv:** numa máquina só (memória compartilhada) a troca de uma linha é barata e
+  a diferença fica dentro do ruído. O ganho da sobreposição deve aparecer com vários nós no NPAD.
+- Em 8192² (100 ger.) a sequencial ficou 15-25% mais lenta que o MPI 1×1 com o mesmo kernel, de
+  forma repetida, mas com ruído de ±15% entre execuções no WSL; pré-tocar o buffer de saída ou
+  imitar o layout do MPI não explicou a diferença com clareza. A conferir no NPAD antes de usar
+  esses números.
+
+No NPAD (a confirmar: módulos de MPI e o gerenciador de filas):
+
+```bash
+module avail openmpi mpich     # ver o que existe
+module load <mpi>
+make mpi && make test-mpi
+```
 
 ## Versão CUDA
 
@@ -322,7 +403,7 @@ que `floor(d·2^32)`. A grade é gravada linha a linha, então 32768² não exig
 make test                                         # testa a life_seq + contrato TIMING
 tests/run_tests.sh                                # sem SIM: testa o oráculo bin/life_ref
 make test-asan                                    # life_seq sob AddressSanitizer + UBSan
-SIM="mpirun -np 4 ./bin/life_mpi" tests/run_tests.sh
+SIM="mpirun -np 1 ./bin/life_mpi_omp" tests/run_tests.sh   # P > 1: use make test-mpi (h >= P)
 ```
 
 O `run_tests.sh` verifica:
@@ -361,7 +442,7 @@ as enxerga no código vetorizado.
 passar no checksum contra a sequencial):
 
 ```bash
-tests/validate.sh ./bin/life_seq "mpirun -np 4 ./bin/life_mpi" 100 1024 4096
+tests/validate.sh ./bin/life_seq "mpirun -np 4 ./bin/life_mpi_omp" 100 1024 4096
 tests/validate.sh ./bin/life_seq ./bin/life_cuda 500 8192
 ```
 

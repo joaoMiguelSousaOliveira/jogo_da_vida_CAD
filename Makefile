@@ -76,6 +76,22 @@ data: $(BIN)/gen_soup
 	  [ -f $$f ] || $(BIN)/gen_soup -n $$n -d $(DENS) -s $(SEED) -o $$f; \
 	done
 
+# Versão MPI + OpenMP (precisa de mpicc; fora do `make` padrão, como a CUDA).
+#   make mpi                        usa o mpicc do PATH
+#   make mpi MPICC=/caminho/mpicc   outro wrapper (ex.: Open MPI fora do PATH)
+#   make test-mpi                   corretude e contrato TIMING com vários P x T
+# Usa o mesmo kernel e as mesmas flags (-O3, OPT) da sequencial, mais -fopenmp.
+MPICC ?= mpicc
+
+.PHONY: mpi test-mpi
+mpi: $(BIN)/life_mpi_omp
+
+$(BIN)/life_mpi_omp: tools/life_mpi_omp.c common/grid_io.c include/grid_io.h include/timing.h include/life_kernel.h | $(BIN)
+	$(MPICC) $(CPPFLAGS) $(CFLAGS) $(OPT) -fopenmp $< common/grid_io.c -o $@
+
+test-mpi: all mpi
+	./tests/test_mpi.sh
+
 # Benchmark da versão sequencial (CSV em results/sequencial/).
 # Mede compute_ms (sem I/O) da linha TIMING; BENCH_WARMUP execuções são descartadas.
 BENCH_SIZES ?= 128 256 512 1024 2048 4096
