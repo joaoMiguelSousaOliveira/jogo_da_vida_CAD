@@ -34,10 +34,10 @@ sudo apt install make        # se ainda não tiver
 make                         # ferramentas em bin/, biblioteca em lib/libgridio.a
 make test                    # testa a life_seq e o contrato TIMING (SIM=... para outra versão)
 make test-asan               # idem com AddressSanitizer + UBSan
+make cuda && make test-cuda  # versão CUDA e sua suíte (precisa de nvcc e GPU)
+make mpi && make test-mpi    # versão MPI + OpenMP e sua suíte (precisa de mpicc/mpirun)
 make data                    # gera data/soup_{1024,4096,8192,16384}.bin (d=0.35, semente 42)
 make data SIZES=32768        # 32768² (1 GiB) se houver disco/memória
-
-make mpi && make test-mpi    # versão MPI + OpenMP e sua suíte (precisa de mpicc/mpirun)
 ```
 
 ## Versão sequencial (baseline oficial de speedup)
@@ -126,7 +126,7 @@ atualizadas por segundo): `w·h·gens_run / compute_ms / 1000`.
 
 ```bash
 make test-timing                              # valida o contrato da life_seq
-make test-timing SIM="./bin/life_cuda"        # Após PR 4
+make test-timing SIM="./bin/life_cuda"        # CUDA (make cuda antes)
 SIM="mpirun -np 4 ./bin/life_mpi_omp" tests/test_timing.sh   # MPI (make mpi antes)
 ```
 
@@ -251,11 +251,14 @@ make mpi && MPIRUN=mpiexec make test-mpi   # MPICH / Intel MPI
 `tools/life_cuda.cu` (compila para `bin/life_cuda`). Duas variantes do kernel,
 ambas com uma thread por célula e blocos 32×8, fronteira toroidal, dois buffers
 no device e redução da população por bloco (shuffle + shared) com `atomicAdd`:
-`basic` (leitura direta) e `tiled` (tile 34×10 na memória compartilhada).
+`basic` (leitura direta da memória global) e `tiled` (tile 34×10 na memória compartilhada).
 
 ```bash
-make cuda                      # RTX 2060 Super (sm_75)
-make cuda CUDA_ARCH=sm_80      # A100 (NPAD)
+make cuda                       # SASS sm_75 (RTX 2060 Super) + sm_80 (A100) + PTX compute_80
+make cuda CUDA_ARCH=native      # só a GPU desta máquina (CUDA 11.6 ou mais novo)
+make cuda CUDA_ARCH=sm_75       # só Turing (CUDA 10.x, sem suporte a sm_80)
+make cuda CUDA_CCBIN=g++-13     # compilador host compatível com a versão do nvcc
+make test-cuda                  # suíte da CUDA (basic e tiled)
 
 ./bin/life_cuda <entrada.bin> <saida.bin> <geracoes> [basic|tiled]
 LIFE_REDUCE_EVERY=10 ./bin/life_cuda data/soup_4096.bin out.bin 100   # conta população a cada 10 ger.
@@ -263,17 +266,71 @@ LIFE_REDUCE_EVERY=10 ./bin/life_cuda data/soup_4096.bin out.bin 100   # conta po
 # Validação contra a sequencial
 tests/validate.sh ./bin/life_seq ./bin/life_cuda 100 127 1024 4096
 LIFE_VARIANT=tiled tests/validate.sh ./bin/life_seq ./bin/life_cuda 100 127 1024 4096
-SIM=./bin/life_cuda tests/run_tests.sh
-LIFE_VARIANT=tiled SIM=./bin/life_cuda tests/run_tests.sh
 ```
 
-O stdout tem só a linha `checksum ...`. Os tempos saem no stderr em uma linha
-`TIMING variant=.. w=.. h=.. gens=.. gens_run=.. readbacks=.. read_ms=.. h2d_ms=..
-kernel_ms=.. d2h_ms=.. write_ms=.. pop=..`, com `kernel_ms` (cudaEvent) separado das
-cópias host↔device da grade e do I/O. O `kernel_ms` inclui a contagem de população
-(fundida ao kernel de passo) e as `readbacks` leituras síncronas dela; use
-`kernel_ms / gens_run` para o tempo por geração (com extinção antecipada,
-`gens_run < gens`). Para validar a variante `tiled` use `LIFE_VARIANT=tiled`.
+O binário padrão traz código nativo para Turing (sm_75) e Ampere (sm_80), então o mesmo
+`bin/life_cuda` roda na máquina local e no NPAD; em GPUs mais novas o PTX é compilado
+por JIT na primeira execução (fora do cronômetro, ver abaixo). Esse padrão precisa do
+**CUDA 11.0 ou mais novo** (primeira versão com `sm_80`). Com um toolkit mais antigo, use
+`CUDA_ARCH=sm_75`. O `make` não rastreia
+mudança de flags: apague `bin/life_cuda` antes de recompilar com outra `CUDA_ARCH`.
+O nvcc só aceita compiladores host até uma certa versão (o CUDA 12.4 suporta até o
+gcc 13); se o `g++` padrão for mais novo, use `CUDA_CCBIN`.
+
+No NPAD (a confirmar: nome dos módulos e versão do gcc compatível com o CUDA instalado):
+
+```bash
+module avail cuda gcc           # ver o que existe
+module load <cuda> <gcc>
+make cuda && make test-cuda
+```
+
+**Medição.** A CUDA segue o contrato `TIMING` (ver acima) com `version=cuda_basic` ou
+`version=cuda_tiled`, `procs=1`, `threads=1`, e os extras `variant`, `gpu` (nome, com `_`
+no lugar de espaços), `cc` (compute capability), `reduce_every`, `readbacks` e `pop`:
+
+```
+TIMING version=cuda_basic w=4096 h=4096 gens=500 gens_run=500 procs=1 threads=1 read_ms=..
+       h2d_ms=.. compute_ms=.. d2h_ms=.. write_ms=.. total_ms=.. variant=basic
+       gpu=NVIDIA_GeForce_RTX_2060_SUPER cc=7.5 reduce_every=0 readbacks=1 pop=..
+```
+
+- `compute_ms` (cudaEvent, com a GPU sincronizada) é só o laço de gerações. Inclui a
+  contagem de população (fundida ao kernel de passo) e as `readbacks` leituras síncronas
+  dela: 1 na última geração, mais uma a cada K com `LIFE_REDUCE_EVERY=K`. Para isolar o
+  custo da redução, compare `K=0` com `K=1`. Com extinção antecipada `gens_run < gens`;
+  o MCUPS do `timing_lib` já usa `gens_run`.
+- `h2d_ms` e `d2h_ms` são as cópias da grade, fora de `compute_ms`.
+- **Aquecimento:** antes do cronômetro rodam as duas instanciações do kernel escolhido (com e
+  sem contagem), o memset e a leitura do contador. Com o carregamento preguiçoso de módulos do
+  CUDA 12 (e o JIT de PTX em GPUs sem SASS no binário), a 1ª chamada de cada kernel é cara;
+  antes só a instanciação sem contagem era aquecida, e a com contagem caía dentro do tempo.
+- A altura é conferida pelo cabeçalho (`grid_read_header`) antes de ler a grade, então uma
+  entrada acima do limite (ver "Limites") é recusada sem pagar a leitura.
+
+**basic × tiled** (RTX 2060 SUPER, sopa d=0,35, 500 gerações, mediana de 5 após 1 aquecimento,
+`compute_ms`):
+
+| N | basic (ms) | tiled antes (ms) | tiled agora (ms) | tiled/basic |
+|---|---:|---:|---:|---:|
+| 4096 | 177 | 322 | 291 | 1,64× |
+| 8192 | 730 | 1272 | 1205 | 1,65× |
+| 16384 | 2990 | 5261 | 4847 | 1,62× |
+
+A carga do tile foi simplificada: o módulo pela largura e pela altura agora só acontece nas
+bordas da grade, e isso deu 5 a 10% de ganho. Outras duas formas de carregar o tile foram
+medidas e ficaram mais lentas. Uma era cada thread carregar a sua célula e as threads de borda
+carregarem o halo (+18 a 25%). A outra era um laço 2D (+30%). Nas duas, só algumas lanes e
+alguns warps fazem o trabalho extra, e esse desvio custa mais que a divisão.
+
+Mesmo assim a `tiled` perde da `basic`. A explicação provável, **ainda não confirmada com
+profiler**, é que o cache L1 da GPU já aproveita o reuso dos 8 vizinhos, que é justamente o que
+o tile tentaria explorar. No WSL os contadores de desempenho da GPU não ficam acessíveis
+(`ERR_NVGPUCTRPERM`); para confirmar, rode o Nsight Compute no NPAD e compare a taxa de acerto
+no L1 (`l1tex__t_sector_hit_rate.pct`) e as paradas em barreira das duas variantes. Além disso, a `tiled` ainda
+paga a barreira (`__syncthreads`), carrega 33% de células extras (o halo) e faz uma 2ª passada
+de carga com só 84 das 256 threads ativas. As duas variantes continuam
+disponíveis para os experimentos. Esses números são da máquina local e precisam ser refeitos no NPAD.
 
 ## Limites
 
@@ -413,6 +470,8 @@ que `floor(d·2^32)`. A grade é gravada linha a linha, então 32768² não exig
 make test                                         # testa a life_seq + contrato TIMING
 tests/run_tests.sh                                # sem SIM: testa o oráculo bin/life_ref
 make test-asan                                    # life_seq sob AddressSanitizer + UBSan
+make test-cuda                                    # CUDA: corretude, TIMING, extinção, gens=0 (basic e tiled)
+make test-mpi                                     # MPI: matriz P x T x halo, TIMING, erros (Open MPI)
 SIM="mpirun -np 1 ./bin/life_mpi_omp" tests/run_tests.sh   # P > 1: use make test-mpi (h >= P)
 ```
 

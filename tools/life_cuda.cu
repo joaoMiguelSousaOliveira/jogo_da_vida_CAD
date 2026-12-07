@@ -18,34 +18,57 @@
  *                      ela zerar (a grade vazia permanece vazia, então a saída
  *                      é idêntica). 0 (padrão): conta só na última geração.
  *
- * Medições (stderr, uma linha parseável):
- *   TIMING variant=.. w=.. h=.. gens=.. gens_run=.. readbacks=.. read_ms=..
- *          h2d_ms=.. kernel_ms=.. d2h_ms=.. write_ms=.. pop=..
- *   kernel_ms mede o laço de gerações no device (cudaEvent), separado das cópias
- *   host<->device da grade e do I/O de arquivo, como pede a proposta.
- *   ATENÇÃO: o laço inclui a contagem de população (fundida ao kernel de passo)
- *   e as leituras síncronas dela (`readbacks`): 1 na última geração, mais uma a
- *   cada K gerações com LIFE_REDUCE_EVERY=K. Para tempo por geração use
- *   kernel_ms / gens_run (não gens: com extinção antecipada gens_run < gens).
- *   Para isolar o custo da redução, compare execuções com K=0 e K=1.
+ * Medição: contrato de include/timing.h (uma linha TIMING no stderr).
+ *   version     cuda_basic | cuda_tiled;  procs=1 threads=1
+ *   h2d_ms      cópia da grade host -> device (cudaEvent)
+ *   compute_ms  laço de gerações no device (cudaEvent, GPU sincronizada antes
+ *               de ler o tempo). Inclui a contagem de população (fundida ao
+ *               kernel de passo) e as leituras síncronas dela (`readbacks`):
+ *               1 na última geração, mais uma a cada K gerações com
+ *               LIFE_REDUCE_EVERY=K. Para isolar o custo da redução, compare
+ *               execuções com K=0 e K=1. Tempo por geração: compute_ms/gens_run
+ *               (com extinção antecipada, gens_run < gens).
+ *   d2h_ms      cópia da grade device -> host (cudaEvent)
+ *   extras      variant, gpu (nome, espaços trocados por _), cc (compute
+ *               capability), reduce_every, readbacks, pop (população final)
+ *
+ * Antes do cronômetro, as DUAS instanciações do kernel escolhido (com e sem
+ * contagem) rodam uma vez: com o carregamento preguiçoso de módulos do CUDA 12
+ * (e JIT de PTX em GPUs sem SASS no binário), a 1ª chamada de cada kernel
+ * custa caro e não pode cair dentro de compute_ms.
  *
  * Os dois buffers ficam no device durante toda a simulação.
  */
 #define _FILE_OFFSET_BITS 64
+/* clock_gettime (timing.h): o g++ já define _POSIX_C_SOURCE em modo C++, e o
+ * nvcc inclui cuda_runtime.h antes deste arquivo; só define se faltar. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "grid_io.h"
+#include "timing.h"
 
 #include <cuda_runtime.h>
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #define BX 32   /* threads por bloco em x (colunas) — 1 warp por linha */
 #define BY 8    /* threads por bloco em y (linhas)  — 256 threads/bloco */
 #define TILE_W (BX + 2)
 #define TILE_H (BY + 2)
+
+/* block_reduce_add supõe 1 warp completo por linha do bloco: a redução por
+ * __shfl_down_sync cobre 32 lanes e warp_sum tem uma entrada por linha. */
+static_assert(BX == 32, "block_reduce_add exige BX == 32 (um warp por linha do bloco)");
+
+/* Limite da versão CUDA: o eixo y da grade de blocos aceita no máximo 65535
+ * blocos e cada bloco cobre BY linhas. Ver a seção "Limites" do README. */
+#define CUDA_MAX_GRID_Y 65535
+#define CUDA_MAX_HEIGHT ((int32_t)CUDA_MAX_GRID_Y * BY)
 
 #define CUDA_CHECK(call)                                                       \
     do {                                                                       \
@@ -63,16 +86,19 @@ __device__ __forceinline__ uint8_t rule(uint8_t alive, int n)
     return (uint8_t)((n == 3) || (alive && n == 2));
 }
 
-/* Módulo não negativo (valores de -1 até h+BY). */
+/* Índice toroidal para x em [-1, n + BX]. O caso comum (0 <= x < n) não faz
+ * divisão; o módulo só roda nas bordas da grade e em grades mais estreitas
+ * que o bloco (n < BX, onde x - n ainda pode passar de n). */
 __device__ __forceinline__ int wrap(int x, int n)
 {
-    x %= n;
-    return x < 0 ? x + n : x;
+    if (x < 0) return x + n;
+    if (x >= n) return x % n;
+    return x;
 }
 
 /*
  * Redução da população do bloco: soma por warp com __shfl_down_sync, soma dos
- * 8 warps na memória compartilhada, e UM atomicAdd por bloco no contador global.
+ * BY warps na memória compartilhada, e UM atomicAdd por bloco no contador global.
  * Todas as threads do bloco DEVEM chamar esta função (sem return antecipado).
  */
 __device__ __forceinline__ void block_reduce_add(int v, unsigned long long *pop)
@@ -125,7 +151,30 @@ __global__ void step_basic(const uint8_t *__restrict__ src,
     if (COUNT) block_reduce_add(next, pop);
 }
 
-/* ---------- Kernel com tiling: tile + halo na memória compartilhada ------- */
+/* ---------- Kernel com tiling: tile + halo na memória compartilhada -------
+ *
+ * Carga do tile (BY+2) x (BX+2) = 340 células com wrap toroidal: as 256 threads
+ * percorrem o tile em ordem linear (2 passadas). wrap() só divide nas bordas da
+ * grade; a versão anterior fazia um módulo pela largura e pela altura por
+ * elemento e era ~5-10% mais lenta.
+ *
+ * Duas alternativas foram medidas e descartadas (RTX 2060 SUPER, 500 ger.):
+ * cada thread carregar a própria célula e as threads de borda carregarem o
+ * halo (+18-25%), e um laço 2D por linhas/colunas do tile (+30%). Nas duas
+ * só as lanes 0-1 (ou 0 e 31) e os warps 0 e BY-1 fazem trabalho extra, e
+ * o desvio custa mais que a divisão.
+ *
+ * Mesmo assim a tiled perde da basic (~1,65x). Hipótese, AINDA NÃO confirmada
+ * com profiler (no WSL os contadores da GPU não estão acessíveis; medir com
+ * Nsight Compute no NPAD): o cache L1 já captura o reuso dos 8 vizinhos que o
+ * tile tenta explorar, e a tiled ainda paga a barreira,
+ * 33% de células extras (halo) e a 2ª passada com só 84 de 256 threads
+ * ativas. Ver a seção "Versão CUDA" do README.
+ *
+ * Threads fora da grade (última faixa de blocos) também carregam, com wrap,
+ * porque as células de borda da grade precisam desses vizinhos, e todas
+ * participam da barreira.
+ */
 template <bool COUNT>
 __global__ void step_tiled(const uint8_t *__restrict__ src,
                            uint8_t *__restrict__ dst,
@@ -133,33 +182,27 @@ __global__ void step_tiled(const uint8_t *__restrict__ src,
 {
     __shared__ uint8_t tile[TILE_H][TILE_W];
 
-    int j0 = blockIdx.x * BX;
-    int i0 = blockIdx.y * BY;
-    int tid = threadIdx.y * BX + threadIdx.x;
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int j = blockIdx.x * BX + tx;
+    const int i = blockIdx.y * BY + ty;
 
-    /* Carga cooperativa do tile (BY+2) x (BX+2), com fronteira toroidal.
-     * Threads fora da grade também carregam e participam da barreira. */
-    for (int idx = tid; idx < TILE_H * TILE_W; idx += BX * BY) {
-        int ti = idx / TILE_W;
-        int tj = idx % TILE_W;
-        int gi = wrap(i0 + ti - 1, h);
-        int gj = wrap(j0 + tj - 1, w);
-        tile[ti][tj] = src[(size_t)gi * w + gj];
+    /* Carga cooperativa: as 256 threads percorrem as 340 células do tile em
+     * ordem linear (2 passadas, quase todas as lanes ativas). */
+    const int i0 = blockIdx.y * BY - 1, j0 = blockIdx.x * BX - 1;
+    for (int idx = ty * BX + tx; idx < TILE_H * TILE_W; idx += BX * BY) {
+        const int ti = idx / TILE_W, tj = idx % TILE_W;   /* constantes: mul/shift */
+        tile[ti][tj] = src[(size_t)wrap(i0 + ti, h) * w + wrap(j0 + tj, w)];
     }
     __syncthreads();
 
-    int j = j0 + threadIdx.x;
-    int i = i0 + threadIdx.y;
     int next = 0;
-
     if (i < h && j < w) {
-        int ty = threadIdx.y + 1;
-        int tx = threadIdx.x + 1;
-        int n = tile[ty - 1][tx - 1] + tile[ty - 1][tx] + tile[ty - 1][tx + 1]
-              + tile[ty][tx - 1]                        + tile[ty][tx + 1]
-              + tile[ty + 1][tx - 1] + tile[ty + 1][tx] + tile[ty + 1][tx + 1];
+        const int y = ty + 1, x = tx + 1;
+        int n = tile[y - 1][x - 1] + tile[y - 1][x] + tile[y - 1][x + 1]
+              + tile[y][x - 1]                      + tile[y][x + 1]
+              + tile[y + 1][x - 1] + tile[y + 1][x] + tile[y + 1][x + 1];
 
-        next = rule(tile[ty][tx], n);
+        next = rule(tile[y][x], n);
         dst[(size_t)i * w + j] = (uint8_t)next;
     }
 
@@ -167,13 +210,6 @@ __global__ void step_tiled(const uint8_t *__restrict__ src,
 }
 
 /* ------------------------------ host ------------------------------------- */
-
-static double now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
-}
 
 /* Lança o kernel certo (variante x com/sem contagem de população). */
 static void launch(int tiled, int count, dim3 grid, dim3 block,
@@ -189,17 +225,52 @@ static void launch(int tiled, int count, dim3 grid, dim3 block,
     }
 }
 
+/* Inteiro >= 0 em decimal, a string inteira (rejeita "", "10x", overflow). */
+static int parse_nonneg(const char *s, long *out)
+{
+    char *endp = NULL;
+    errno = 0;
+    long v = strtol(s, &endp, 10);
+    if (endp == s || *endp != '\0' || errno == ERANGE || v < 0)
+        return -1;
+    *out = v;
+    return 0;
+}
+
+/* Copia o nome da GPU trocando o que não for [A-Za-z0-9._-] por '_', para
+ * caber num campo key=value da linha TIMING (que é separada por espaços). */
+static void sanitize(char *dst, size_t cap, const char *src)
+{
+    size_t k = 0;
+    for (; src[k] && k + 1 < cap; k++) {
+        char c = src[k];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+        dst[k] = ok ? c : '_';
+    }
+    dst[k] = '\0';
+}
+
+static void height_error(int32_t h)
+{
+    fprintf(stderr,
+            "altura %" PRId32 " excede o limite da versao CUDA (%" PRId32 " linhas); "
+            "veja a secao Limites do README\n",
+            h, CUDA_MAX_HEIGHT);
+}
+
 int main(int argc, char **argv)
 {
+    const double t_start = timing_now_ms();
+
     if (argc < 4 || argc > 5) {
         fprintf(stderr, "uso: %s entrada.bin saida.bin geracoes [basic|tiled]\n", argv[0]);
         return 2;
     }
 
-    char *endp = NULL;
-    long gens = strtol(argv[3], &endp, 10);
-    if (*endp != '\0' || gens < 0) {
-        fprintf(stderr, "geracoes deve ser um inteiro >= 0\n");
+    long gens;
+    if (parse_nonneg(argv[3], &gens)) {
+        fprintf(stderr, "geracoes deve ser um inteiro >= 0: '%s'\n", argv[3]);
         return 2;
     }
 
@@ -215,35 +286,53 @@ int main(int argc, char **argv)
 
     long reduce_every = 0;
     const char *re = getenv("LIFE_REDUCE_EVERY");
-    if (re && *re) reduce_every = strtol(re, NULL, 10);
-    if (reduce_every < 0) reduce_every = 0;
+    /* Definida (mesmo vazia) => precisa ser válida: um LIFE_REDUCE_EVERY= em
+     * branco num script de job não pode virar K=0 em silêncio. */
+    if (re && parse_nonneg(re, &reduce_every)) {
+        fprintf(stderr, "LIFE_REDUCE_EVERY deve ser um inteiro >= 0: '%s'\n", re);
+        return 2;
+    }
 
-    /* --- leitura (I/O oficial do projeto) --- */
-    double t_read0 = now_ms();
+    /* --- leitura (I/O oficial do projeto) ---
+     * O cabeçalho é lido antes do arquivo inteiro para rejeitar uma altura
+     * acima do limite da versão CUDA sem pagar a leitura de toda a grade. */
+    double t0 = timing_now_ms();
     int32_t w, h;
-    uint8_t *host;
-    int err = grid_read(argv[1], &w, &h, &host);
+    int err = grid_read_header(argv[1], &w, &h);
     if (err) {
         fprintf(stderr, "%s: %s\n", argv[1], grid_strerror(err));
         return 1;
     }
-    double read_ms = now_ms() - t_read0;
-
-    size_t n = grid_cells(w, h);
-    dim3 block(BX, BY);
-    /* Limite da versão CUDA: o eixo y da grade aceita no máximo 65535 blocos,
-     * e cada bloco cobre BY=8 linhas, logo altura <= 524.280. Isso é MENOR que o
-     * GRID_MAX_DIM (2^20) do grid_io; está fora do escopo do projeto (N <= 32768).
-     * Ver a seção "Limites" do README. */
-    dim3 grid((w + BX - 1) / BX, (h + BY - 1) / BY);
-    if (grid.y > 65535) {
-        fprintf(stderr,
-                "altura %d excede o limite da versao CUDA (%d linhas); "
-                "veja a secao Limites do README\n",
-                h, 65535 * BY);
+    if (h > CUDA_MAX_HEIGHT) {
+        height_error(h);
+        return 1;
+    }
+    uint8_t *host;
+    err = grid_read(argv[1], &w, &h, &host);
+    if (err) {
+        fprintf(stderr, "%s: %s\n", argv[1], grid_strerror(err));
+        return 1;
+    }
+    /* grid_read reabre o arquivo e relê as dimensões: se ele foi trocado entre
+     * as duas leituras, a nova altura também precisa respeitar o limite. */
+    if (h > CUDA_MAX_HEIGHT) {
+        height_error(h);
         free(host);
         return 1;
     }
+    const double read_ms = timing_now_ms() - t0;
+
+    /* GPU usada (vai para o TIMING). */
+    int dev = 0;
+    cudaDeviceProp prop;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
+    char gpu_name[sizeof prop.name];
+    sanitize(gpu_name, sizeof gpu_name, prop.name);
+
+    size_t n = grid_cells(w, h);
+    dim3 block(BX, BY);
+    dim3 grid((w + BX - 1) / BX, (h + BY - 1) / BY);
 
     uint8_t *d_cur, *d_nxt;
     unsigned long long *d_pop;
@@ -251,37 +340,43 @@ int main(int argc, char **argv)
     CUDA_CHECK(cudaMalloc(&d_nxt, n));
     CUDA_CHECK(cudaMalloc(&d_pop, sizeof(unsigned long long)));
 
-    cudaEvent_t e0, e1, e2, e3;
+    cudaEvent_t e0, e1, e2, e3, k0, k1;
     CUDA_CHECK(cudaEventCreate(&e0));
     CUDA_CHECK(cudaEventCreate(&e1));
     CUDA_CHECK(cudaEventCreate(&e2));
     CUDA_CHECK(cudaEventCreate(&e3));
+    CUDA_CHECK(cudaEventCreate(&k0));
+    CUDA_CHECK(cudaEventCreate(&k1));
 
     /* --- host -> device --- */
     CUDA_CHECK(cudaEventRecord(e0));
     CUDA_CHECK(cudaMemcpy(d_cur, host, n, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaEventRecord(e1));
 
-    /* aquecimento: 1 passo que escreve em d_nxt e não altera o estado (sem swap) */
+    /* --- aquecimento (fora do cronômetro) ---
+     * As duas instanciações do kernel escolhido, mais o memset e a leitura do
+     * contador que o laço usa. Escrevem só em d_nxt e d_pop: o estado (d_cur)
+     * não muda, e d_pop é zerado de novo antes de cada contagem do laço. */
+    unsigned long long pop = 0;
+    CUDA_CHECK(cudaMemsetAsync(d_pop, 0, sizeof pop));
     launch(tiled, 0, grid, block, d_cur, d_nxt, w, h, d_pop);
     CUDA_CHECK(cudaGetLastError());
+    launch(tiled, 1, grid, block, d_cur, d_nxt, w, h, d_pop);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpy(&pop, d_pop, sizeof pop, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaDeviceSynchronize());
 
     /* --- simulação: tudo no device, troca de ponteiros a cada geração --- */
-    unsigned long long pop = 0;
     int pop_known = 0;
-    long gens_run = 0;       /* geracoes realmente executadas (< gens se houver extincao) */
-    long readbacks = 0;      /* leituras sincronas da populacao no laco */
-    cudaEvent_t k0, k1;
-    CUDA_CHECK(cudaEventCreate(&k0));
-    CUDA_CHECK(cudaEventCreate(&k1));
+    long gens_run = 0;       /* gerações realmente executadas (< gens se houver extinção) */
+    long readbacks = 0;      /* leituras síncronas da população no laço */
     CUDA_CHECK(cudaEventRecord(k0));
 
     for (long g = 0; g < gens; g++) {
         int last = (g == gens - 1);
         int check = (reduce_every > 0 && ((g + 1) % reduce_every == 0));
         if (last || check) {
-            CUDA_CHECK(cudaMemsetAsync(d_pop, 0, sizeof(unsigned long long)));
+            CUDA_CHECK(cudaMemsetAsync(d_pop, 0, sizeof pop));
             launch(tiled, 1, grid, block, d_cur, d_nxt, w, h, d_pop);
         } else {
             launch(tiled, 0, grid, block, d_cur, d_nxt, w, h, d_pop);
@@ -300,8 +395,8 @@ int main(int argc, char **argv)
 
     CUDA_CHECK(cudaEventRecord(k1));
     CUDA_CHECK(cudaEventSynchronize(k1));
-    float kernel_ms = 0.f;
-    CUDA_CHECK(cudaEventElapsedTime(&kernel_ms, k0, k1));
+    float compute_ms = 0.f;
+    CUDA_CHECK(cudaEventElapsedTime(&compute_ms, k0, k1));
 
     /* --- device -> host --- */
     CUDA_CHECK(cudaEventRecord(e2));
@@ -321,22 +416,36 @@ int main(int argc, char **argv)
     }
 
     /* --- escrita (I/O oficial) --- */
-    double t_w0 = now_ms();
+    t0 = timing_now_ms();
     err = grid_write(argv[2], w, h, host);
     if (err) {
         fprintf(stderr, "%s: %s\n", argv[2], grid_strerror(err));
         return 1;
     }
-    double write_ms = now_ms() - t_w0;
+    const double write_ms = timing_now_ms() - t0;
 
     printf("checksum %016" PRIx64 "\n", grid_checksum(host, n));
 
-    fprintf(stderr,
-            "TIMING variant=%s w=%d h=%d gens=%ld gens_run=%ld readbacks=%ld "
-            "read_ms=%.3f h2d_ms=%.3f kernel_ms=%.3f d2h_ms=%.3f write_ms=%.3f "
-            "pop=%" PRIu64 "\n",
-            variant, w, h, gens, gens_run, readbacks, read_ms, h2d_ms, kernel_ms,
-            d2h_ms, write_ms, host_pop);
+    char extra[512];
+    snprintf(extra, sizeof extra,
+             "variant=%s gpu=%s cc=%d.%d reduce_every=%ld readbacks=%ld pop=%" PRIu64,
+             variant, gpu_name, prop.major, prop.minor, reduce_every, readbacks, host_pop);
+
+    struct timing_report rep;
+    rep.version = tiled ? "cuda_tiled" : "cuda_basic";
+    rep.w = w;
+    rep.h = h;
+    rep.gens = gens;
+    rep.gens_run = gens_run;
+    rep.procs = 1;
+    rep.threads = 1;
+    rep.read_ms = read_ms;
+    rep.h2d_ms = h2d_ms;
+    rep.compute_ms = compute_ms;
+    rep.d2h_ms = d2h_ms;
+    rep.write_ms = write_ms;
+    rep.total_ms = timing_now_ms() - t_start;
+    timing_print(stderr, &rep, extra);
 
     cudaFree(d_cur);
     cudaFree(d_nxt);
