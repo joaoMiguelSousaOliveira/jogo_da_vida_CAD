@@ -44,6 +44,8 @@
  *               leitura de volta, `readbacks`, como na CUDA)
  *   d2h_ms      omp_target_memcpy da grade dispositivo -> host
  *   extras      device, devices, offload=gpu, reduce_every, readbacks, pop
+ * Com geracoes = 0 nada vai para a GPU (a saída é a entrada): h2d, compute e
+ * d2h ficam 0, mas a verificação de offload continua valendo.
  * Antes do cronômetro, as duas versões do kernel (com e sem contagem) rodam
  * uma vez: a 1ª região target paga a carga do módulo e a inicialização do
  * dispositivo, que não podem cair em compute_ms.
@@ -121,6 +123,69 @@ static uint64_t step(const uint8_t *src, uint8_t *dst, int32_t w, int32_t h,
     return pop;
 }
 
+/* Resultado da simulação no dispositivo. */
+struct device_run {
+    double h2d_ms, compute_ms, d2h_ms;
+    uint64_t pop;
+    int pop_known;
+    long gens_run, readbacks;
+};
+
+/* Copia `grid` para a GPU, roda as gerações com os dados residentes e traz
+ * o resultado de volta para `grid`. Retorna 0 ou 1 (erro já impresso). */
+static int run_on_device(uint8_t *grid, int32_t w, int32_t h, long gens,
+                         long reduce_every, int dev, int host,
+                         struct device_run *out)
+{
+    const size_t n = grid_cells(w, h);
+    uint8_t *d_cur = (uint8_t *)omp_target_alloc(n, dev);
+    uint8_t *d_nxt = (uint8_t *)omp_target_alloc(n, dev);
+    if (!d_cur || !d_nxt) {
+        fprintf(stderr, "omp_target_alloc falhou (%zu bytes x 2 no dispositivo %d)\n", n, dev);
+        return 1;
+    }
+
+    /* --- host -> dispositivo --- */
+    double t0 = timing_now_ms();
+    if (omp_target_memcpy(d_cur, grid, n, 0, 0, dev, host)) {
+        fprintf(stderr, "omp_target_memcpy host->dispositivo falhou\n");
+        return 1;
+    }
+    out->h2d_ms = timing_now_ms() - t0;
+
+    /* --- aquecimento: as duas versões do kernel; escrevem só em d_nxt --- */
+    (void)step(d_cur, d_nxt, w, h, dev, 0);
+    (void)step(d_cur, d_nxt, w, h, dev, 1);
+
+    /* --- laço de gerações: tudo no dispositivo, troca de ponteiros --- */
+    t0 = timing_now_ms();
+    for (long g = 0; g < gens; g++) {
+        const int last = (g == gens - 1);
+        const int check = (reduce_every > 0 && ((g + 1) % reduce_every == 0));
+        const uint64_t p = step(d_cur, d_nxt, w, h, dev, last || check);
+        uint8_t *tmp = d_cur; d_cur = d_nxt; d_nxt = tmp;
+        out->gens_run++;
+        if (last || check) {
+            out->pop = p;
+            out->readbacks++;
+            out->pop_known = 1;
+            if (p == 0) break;   /* extinção: grade vazia continua vazia */
+        }
+    }
+    out->compute_ms = timing_now_ms() - t0;
+
+    /* --- dispositivo -> host --- */
+    t0 = timing_now_ms();
+    if (omp_target_memcpy(grid, d_cur, n, 0, 0, host, dev)) {
+        fprintf(stderr, "omp_target_memcpy dispositivo->host falhou\n");
+        return 1;
+    }
+    out->d2h_ms = timing_now_ms() - t0;
+    omp_target_free(d_cur, dev);
+    omp_target_free(d_nxt, dev);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const double t_start = timing_now_ms();
@@ -172,54 +237,19 @@ int main(int argc, char **argv)
     const double read_ms = timing_now_ms() - t0;
     const size_t n = grid_cells(w, h);
 
-    uint8_t *d_cur = (uint8_t *)omp_target_alloc(n, dev);
-    uint8_t *d_nxt = (uint8_t *)omp_target_alloc(n, dev);
-    if (!d_cur || !d_nxt) {
-        fprintf(stderr, "omp_target_alloc falhou (%zu bytes x 2 no dispositivo %d)\n", n, dev);
+    /* --- simulação no dispositivo ---
+     * Com gens == 0 a saída é a própria entrada: nada vai para a GPU (sem
+     * alocar os dois buffers, sem cópias nem aquecimento), e h2d/compute/d2h
+     * ficam 0. A verificação de offload acima continua valendo, então o
+     * binário recusa rodar sem GPU mesmo nesse caso. Assim uma grade que cabe
+     * na RAM mas não cabe duas vezes na GPU ainda pode ser regravada. */
+    struct device_run r = {0};
+    if (gens > 0 && run_on_device(grid, w, h, gens, reduce_every, dev, host, &r))
         return 1;
-    }
-
-    /* --- host -> dispositivo --- */
-    t0 = timing_now_ms();
-    if (omp_target_memcpy(d_cur, grid, n, 0, 0, dev, host)) {
-        fprintf(stderr, "omp_target_memcpy host->dispositivo falhou\n");
-        return 1;
-    }
-    const double h2d_ms = timing_now_ms() - t0;
-
-    /* --- aquecimento: as duas versões do kernel; escrevem só em d_nxt --- */
-    (void)step(d_cur, d_nxt, w, h, dev, 0);
-    (void)step(d_cur, d_nxt, w, h, dev, 1);
-
-    /* --- laço de gerações: tudo no dispositivo, troca de ponteiros --- */
-    uint64_t pop = 0;
-    int pop_known = 0;
-    long gens_run = 0, readbacks = 0;
-    t0 = timing_now_ms();
-    for (long g = 0; g < gens; g++) {
-        const int last = (g == gens - 1);
-        const int check = (reduce_every > 0 && ((g + 1) % reduce_every == 0));
-        const uint64_t p = step(d_cur, d_nxt, w, h, dev, last || check);
-        uint8_t *tmp = d_cur; d_cur = d_nxt; d_nxt = tmp;
-        gens_run++;
-        if (last || check) {
-            pop = p;
-            readbacks++;
-            pop_known = 1;
-            if (pop == 0) break;   /* extinção: grade vazia continua vazia */
-        }
-    }
-    const double compute_ms = timing_now_ms() - t0;
-
-    /* --- dispositivo -> host --- */
-    t0 = timing_now_ms();
-    if (omp_target_memcpy(grid, d_cur, n, 0, 0, host, dev)) {
-        fprintf(stderr, "omp_target_memcpy dispositivo->host falhou\n");
-        return 1;
-    }
-    const double d2h_ms = timing_now_ms() - t0;
-    omp_target_free(d_cur, dev);
-    omp_target_free(d_nxt, dev);
+    const double h2d_ms = r.h2d_ms, compute_ms = r.compute_ms, d2h_ms = r.d2h_ms;
+    const uint64_t pop = r.pop;
+    const int pop_known = r.pop_known;
+    const long gens_run = r.gens_run, readbacks = r.readbacks;
 
     /* autoverificação: a população do dispositivo bate com a do host */
     const uint64_t host_pop = grid_population(grid, n);

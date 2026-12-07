@@ -83,7 +83,10 @@ case_run() {
 
 case_run "campos do contrato (version, procs, threads, offload)" 0 "$TMP/soup.bin" 10 \
     version=omp_gpu procs=1 threads=1 offload=gpu gens=10 gens_run=10 readbacks=1
-case_run "gens=0: saida igual a entrada" 0 "$TMP/soup.bin" 0 gens_run=0 readbacks=0
+# gens=0: nada vai para a GPU (sem alocar, copiar nem aquecer), então as três
+# medições do dispositivo são exatamente 0.
+case_run "gens=0: saida igual a entrada, sem trabalho na GPU" 0 "$TMP/soup.bin" 0 \
+    gens_run=0 readbacks=0 h2d_ms=0 compute_ms=0 d2h_ms=0
 case_run "extincao com K=1: para na 1a geracao" 1 "$TMP/few.bin" 100 gens_run=1 readbacks=1 pop=0
 case_run "extincao com K=3: so detecta na 3a geracao" 3 "$TMP/few.bin" 100 gens_run=3 readbacks=1 pop=0
 case_run "extincao com K=0: roda todas as geracoes" 0 "$TMP/few.bin" 100 gens_run=100 readbacks=1 pop=0
@@ -99,6 +102,15 @@ if [ "$st" = 1 ] && grep -q "abortando para nao medir a CPU" "$TMP/stderr" && [ 
     ok "OMP_TARGET_OFFLOAD=DISABLED => recusa (exit 1), sem checksum"
 else
     bad "offload desligado: exit $st, stderr: $(head -c 200 "$TMP/stderr")"
+fi
+
+# Mesmo com gens=0 (que não usa a GPU), o binário não pode rodar sem ela.
+OMP_TARGET_OFFLOAD=DISABLED "$GPU" "$TMP/soup.bin" "$TMP/out.bin" 0 >"$TMP/stdout" 2>"$TMP/stderr"
+st=$?
+if [ "$st" = 1 ] && grep -q "abortando para nao medir a CPU" "$TMP/stderr" && [ ! -s "$TMP/stdout" ]; then
+    ok "OMP_TARGET_OFFLOAD=DISABLED com gens=0 => tambem recusa"
+else
+    bad "offload desligado com gens=0: exit $st, stderr: $(head -c 200 "$TMP/stderr")"
 fi
 
 echo "[5] Erros de uso e validacao contra a life_seq"
