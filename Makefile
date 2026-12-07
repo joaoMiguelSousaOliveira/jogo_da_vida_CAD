@@ -3,7 +3,7 @@
 #
 #   make            compila as ferramentas em bin/ e a biblioteca lib/libgridio.a
 #   make test       testa a life_seq (SIM="comando" para outro simulador) + contrato TIMING
-#   make test-asan  suíte da life_seq com AddressSanitizer + UBSan
+#   make test-asan  suíte da life_seq com AddressSanitizer + UBSan (caminho escalar)
 #   make data       gera as sopas usadas nos experimentos em data/
 #   make clean
 #
@@ -21,7 +21,7 @@ OPT     ?=
 BIN   := bin
 LIB   := lib/libgridio.a
 TOOLS := gen_soup rle2grid gridsum gridcmp life_ref life_seq
-PROGS := $(addprefix $(BIN)/,$(TOOLS)) $(BIN)/test_grid_io
+PROGS := $(addprefix $(BIN)/,$(TOOLS)) $(BIN)/test_grid_io $(BIN)/test_life_kernel
 
 SIZES ?= 1024 4096 8192 16384
 SEED  ?= 42
@@ -41,18 +41,26 @@ $(BIN)/%: tools/%.c common/grid_io.c include/grid_io.h include/timing.h include/
 $(BIN)/test_grid_io: tests/test_grid_io.c common/grid_io.c include/grid_io.h | $(BIN)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< common/grid_io.c -o $@
 
+# Teste unitário do kernel: flags de PRODUÇÃO (laço vetorizado) + páginas de guarda.
+$(BIN)/test_life_kernel: tests/test_life_kernel.c include/life_kernel.h | $(BIN)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPT) $< -o $@
+
 $(BIN) lib:
 	mkdir -p $@
 
 test: all
+	./bin/test_life_kernel
 	SIM="$${SIM:-./bin/life_seq}" ./tests/run_tests.sh
 	SIM="$${SIM:-./bin/life_seq}" ./tests/test_timing.sh
 	python3 ./tests/test_timing_lib.py
 
-# Suíte da life_seq com sanitizers. Pega leitura/escrita fora dos limites que
-# NÃO alteram a saída (o teste normal não vê). Exige libasan/libubsan instaladas.
+# Suíte da life_seq com AddressSanitizer + UBSan, com as flags de produção.
+# ATENÇÃO: o gcc NÃO vetoriza o laço do kernel quando há -fsanitize (medido), então esta
+# suíte não exerce o código vetorizado; quem cobre isso é o bin/test_life_kernel (páginas
+# de guarda, binário de produção). Aqui ficam I/O, main e o caminho escalar.
+# Exige libasan/libubsan instaladas.
 test-asan: all
-	$(CC) $(CPPFLAGS) -O1 -g -Wall -Wextra -std=c11 -fsanitize=address,undefined \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPT) -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 		-fno-sanitize-recover=all tools/life_seq.c common/grid_io.c -o $(BIN)/life_seq_asan
 	SIM=$(BIN)/life_seq_asan ./tests/run_tests.sh
 

@@ -1,7 +1,9 @@
 /*
  * life_kernel.h — núcleo de cálculo do Jogo da Vida (B3/S23, Moore) para as
- * versões de CPU (sequencial, MPI+OpenMP). Fonte única do stencil: assim, a
- * comparação entre versões mede o paralelismo, e não diferenças de kernel.
+ * versões de CPU. Hoje é usado pela sequencial (life_seq); a versão MPI+OpenMP,
+ * ainda a implementar, deve usar esta mesma função. A ideia é ter uma fonte
+ * única do stencil: assim a comparação entre versões mede o paralelismo, e não
+ * diferenças de kernel.
  *
  * A unidade de trabalho é UMA LINHA de saída, calculada a partir das três
  * linhas de entrada que a cercam (acima, atual, abaixo). Quem chama decide de
@@ -11,7 +13,7 @@
  *   - OpenMP: `#pragma omp parallel for` sobre i chamando life_row().
  * A fronteira toroidal em j (colunas) é resolvida aqui dentro.
  *
- * Decisões de desempenho (medidas, ver README "Baseline sequencial"):
+ * Decisões de desempenho (medidas, ver README "Versão sequencial"):
  *   - Interior (colunas 1..w-2) sem nenhum desvio no laço: o wrap só é tratado
  *     nas colunas 0 e w-1. Sem desvios o compilador consegue vetorizar.
  *   - A soma dos 8 vizinhos é acumulada em uint8_t (o máximo é 8). Somar em

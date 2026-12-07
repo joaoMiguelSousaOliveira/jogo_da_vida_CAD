@@ -56,6 +56,14 @@ expect_diff() {
 
 pop_of() { "$B/gridsum" "$1" | sed -E 's/.*pop=([0-9]+).*/\1/'; }
 
+# Fixtures com verificação: apagam a saída anterior e falham se o gerador/oráculo
+# falhar ou não produzir arquivo. Sem isso, um erro na geração deixaria o arquivo
+# do caso anterior no lugar e os dois simuladores concordariam sobre a grade errada.
+# fixture <largura> <altura> <densidade> <semente> <saida>
+fixture() { rm -f "$5"; "$B/gen_soup" -n "$1" -H "$2" -d "$3" -s "$4" -o "$5" > /dev/null 2>&1 && [ -s "$5" ]; }
+# oracle <entrada> <geracoes> <saida>
+oracle()  { rm -f "$3"; "$B/life_ref" "$1" "$3" "$2" > /dev/null 2>&1 && [ -s "$3" ]; }
+
 echo "Simulador: $SIM"
 
 # ------------------------------------------------------------------
@@ -157,23 +165,35 @@ echo "[6] Validacao cruzada com o oraculo (sopas aleatorias, bit a bit)"
 for spec in 64x64:1 97x61:37 33x128:100 200x3:25; do
     dims=${spec%%:*}; gens=${spec##*:}
     w=${dims%%x*}; h=${dims##*x}
-    "$B/gen_soup" -n "$w" -H "$h" -d 0.35 -s 2026 -o "$TMP/soup.bin" 2>/dev/null
-    "$B/life_ref" "$TMP/soup.bin" "$TMP/ref.bin" "$gens" > /dev/null
+    if ! fixture "$w" "$h" 0.35 2026 "$TMP/soup.bin" || ! oracle "$TMP/soup.bin" "$gens" "$TMP/ref.bin"; then
+        bad "sopa ${w}x${h}, $gens geracoes (falha ao gerar a entrada ou a referencia)"; continue
+    fi
     expect_same "sopa ${w}x${h}, $gens geracoes" "$TMP/soup.bin" "$gens" "$TMP/ref.bin"
 done
 
 # ------------------------------------------------------------------
 echo "[7] Kernel vetorizado: grades estreitas e larguras em torno dos limites de SIMD"
-# O interior do kernel e vetorizado; erros de borda, de resto do laco vetorizado e
-# de aliasing (h == 1 e h == 2 repetem linhas) so aparecem com larguras/alturas
-# pequenas ou perto de multiplos de 8/16/32. Compara bit a bit com o oraculo.
+# O interior do kernel e vetorizado e roda w-2 iteracoes (as colunas 0 e w-1 sao
+# tratadas a parte). Erros de borda, de resto do laco vetorizado e de aliasing
+# (h == 1 e h == 2 repetem linhas) so aparecem com larguras/alturas pequenas ou
+# com o interior perto de multiplos de 16/32/64. Por isso a lista tem, para cada
+# um desses multiplos m, as larguras w = m-1, m, m+1 (interior m-3..m-1) e tambem
+# w = m+1, m+2, m+3 (interior m-1, m, m+1: encaixe exato e sobra de 1 celula).
+# Compara bit a bit com o oraculo. (A cobertura exaustiva de larguras e de acessos
+# fora dos limites esta em bin/test_life_kernel.)
 narrow_total=0; narrow_bad=0
-for w in 1 2 3 4 5 7 8 9 15 16 17 31 32 33 63 64 65 100; do
+for w in 1 2 3 4 5 7 8 9 15 16 17 18 19 31 32 33 34 35 63 64 65 66 67 100; do
     for h in 1 2 3 5 8; do
-        "$B/gen_soup" -n "$w" -H "$h" -d 0.45 -s $((w * 31 + h)) -o "$TMP/nsoup.bin" 2>/dev/null
+        if ! fixture "$w" "$h" 0.45 $((w * 31 + h)) "$TMP/nsoup.bin"; then
+            narrow_total=$((narrow_total + 2)); narrow_bad=$((narrow_bad + 2))
+            echo "        falha ao gerar a entrada ${w}x${h}"; continue
+        fi
         for gens in 1 4; do
             narrow_total=$((narrow_total + 1))
-            "$B/life_ref" "$TMP/nsoup.bin" "$TMP/nref.bin" "$gens" > /dev/null
+            if ! oracle "$TMP/nsoup.bin" "$gens" "$TMP/nref.bin"; then
+                narrow_bad=$((narrow_bad + 1)); echo "        oraculo falhou em ${w}x${h}, $gens geracao(oes)"; continue
+            fi
+            rm -f "$TMP/nout.bin"
             if ! sim "$TMP/nsoup.bin" "$TMP/nout.bin" "$gens" || ! same "$TMP/nref.bin" "$TMP/nout.bin"; then
                 narrow_bad=$((narrow_bad + 1))
                 echo "        diverge do oraculo: ${w}x${h}, $gens geracao(oes)"
@@ -181,8 +201,8 @@ for w in 1 2 3 4 5 7 8 9 15 16 17 31 32 33 63 64 65 100; do
         done
     done
 done
-[ "$narrow_bad" = 0 ] && ok "$narrow_total casos (18 larguras x 5 alturas x 2 geracoes) identicos ao oraculo" \
-                      || bad "grades estreitas: $narrow_bad de $narrow_total divergem do oraculo"
+[ "$narrow_bad" = 0 ] && ok "$narrow_total casos (24 larguras x 5 alturas x 2 geracoes) identicos ao oraculo" \
+                      || bad "grades estreitas: $narrow_bad de $narrow_total com falha"
 
 # ------------------------------------------------------------------
 echo
